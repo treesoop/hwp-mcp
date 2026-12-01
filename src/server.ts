@@ -264,7 +264,7 @@ const TOOLS = [
   {
     name: "delete_hwp_paragraph",
     description:
-      "Delete the Nth paragraph (0-based) from an .hwpx body. Args: file_path, index, output_path (optional).",
+      "Delete the Nth body paragraph (0-based) from an .hwpx. Paragraphs inside tables, headers/footers or text boxes are not counted; deleting a paragraph that holds a table removes the table. The paragraph holding the section properties (usually #0) cannot be deleted. Args: file_path, index, output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
@@ -308,7 +308,7 @@ const TOOLS = [
   {
     name: "set_hwp_paragraph_text",
     description:
-      "Replace the entire text of the Nth paragraph (0-based) in an .hwpx body with new text. The paragraph attributes (paraPr/style refs) are preserved; runs are collapsed into a single <hp:run> with the new text. Args: file_path, index, text, output_path (optional).",
+      "Replace the text of the Nth body paragraph (0-based) in an .hwpx. Paragraphs inside tables, headers/footers or text boxes are not counted (use set_hwp_cell_text for table cells). The paragraph attributes are preserved, and so are section properties, controls, tables and pictures anchored in the paragraph; only its own text runs are replaced by a single run. Args: file_path, index, text, output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
@@ -323,7 +323,7 @@ const TOOLS = [
   {
     name: "set_hwp_cell_text",
     description:
-      "Replace a single cell's text in a table inside an .hwpx. Args: file_path, table_index, row, col (all 0-based), text, output_path (optional).",
+      "Replace a single cell's text in a table inside an .hwpx (empty cells included). table_index follows read_hwp_tables; row/col are the Nth <hp:tr>/<hp:tc> (0-based). The cell's first paragraph receives the text, other text-only paragraphs in the cell are removed, and nested tables/pictures are kept. Args: file_path, table_index, row, col, text, output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
@@ -385,13 +385,14 @@ const TOOLS = [
   {
     name: "insert_hwp_image",
     description:
-      "Insert a new image into an .hwpx — adds the file to BinData/, registers it in content.hpf, and appends a paragraph with an inline <hp:pic>. Args: file_path, source_path, ext (png/jpg/bmp/gif; auto from source_path if omitted), output_path (optional).",
+      "Insert a new image into an .hwpx — adds the file to BinData/, registers it in content.hpf, and appends a paragraph with an inline <hp:pic> at the end of the body. The picture keeps the image's aspect ratio; width_mm sets its width (default: the image's size at 96 dpi, capped to the text width). Args: file_path, source_path, ext (png/jpg/bmp/gif; auto from source_path if omitted), width_mm (optional), output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
         file_path: { type: "string" },
         source_path: { type: "string" },
         ext: { type: "string" },
+        width_mm: { type: "number" },
         output_path: { type: "string" },
       },
       required: ["file_path", "source_path"],
@@ -400,7 +401,7 @@ const TOOLS = [
   {
     name: "apply_hwp_paragraph_style",
     description:
-      "Apply paragraph formatting (alignment·indent·line_spacing) to the Nth paragraph in an .hwpx. Adds a new paraPr to header.xml and retargets the paragraph's paraPrIDRef. align: LEFT|CENTER|RIGHT|JUSTIFY|DISTRIBUTE. Args: file_path, paragraph_index, align/indent/line_spacing (any subset), output_path (optional).",
+      "Apply paragraph formatting (alignment·indent·line_spacing) to the Nth body paragraph in an .hwpx. Clones the paragraph's current paraPr in header.xml (other settings are kept), applies the changes, and retargets the paragraph. align: LEFT|CENTER|RIGHT|JUSTIFY|DISTRIBUTE; indent: first-line indent in HWP units (1pt = 100, negative = hanging); line_spacing: percent (e.g. 160). Args: file_path, paragraph_index, align/indent/line_spacing (any subset), output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
@@ -466,7 +467,7 @@ const TOOLS = [
   {
     name: "apply_hwp_text_style",
     description:
-      "Apply formatting (color/bold/italic/underline/font_size) to the first run that contains target_text. Adds a new charPr to header.xml and retargets the matching <hp:run>. Color is a 6-digit hex (e.g. 'FF0000'). Args: file_path, target_text, color/bold/italic/underline/font_size (any subset), output_path (optional).",
+      "Apply formatting (color/bold/italic/underline/font_size) to the first run that contains target_text. Clones that run's charPr in header.xml (its font, size and colour are kept), applies the changes, and retargets the run; the whole run is restyled. Color is a 6-digit hex (e.g. 'FF0000'); font_size is in points (e.g. 12; values above 200 are read as HWP units). Args: file_path, target_text, color/bold/italic/underline/font_size (any subset), output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {

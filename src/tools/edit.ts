@@ -253,6 +253,8 @@ export interface InsertImageArgs {
   file_path: string;
   source_path: string;
   ext?: string;
+  /** Picture width in mm; the height follows the image's aspect ratio. */
+  width_mm?: number;
   output_path?: string;
 }
 
@@ -266,16 +268,30 @@ export async function insertHwpImage(args: InsertImageArgs): Promise<string> {
     ? args.output_path
     : defaultOutput(args.file_path, "img-added");
   const allowedExts = new Set(["png", "jpg", "bmp", "gif"]);
-  const ext = (args.ext ?? extname(args.source_path).slice(1).toLowerCase()) as "png" | "jpg" | "bmp" | "gif";
+  const rawExt = (args.ext ?? extname(args.source_path).slice(1)).toLowerCase();
+  const ext = (rawExt === "jpeg" ? "jpg" : rawExt) as "png" | "jpg" | "bmp" | "gif";
   if (!allowedExts.has(ext)) {
     return `지원하지 않는 형식 (unsupported ext): .${ext}. png/jpg/bmp/gif 만 지원.`;
   }
+  if (args.width_mm !== undefined && !(args.width_mm > 0)) {
+    return `width_mm 는 0보다 커야 합니다 (width_mm must be > 0): ${args.width_mm}`;
+  }
   try {
-    const r = await insertHwpxImage(args.file_path, out, args.source_path, ext);
-    return `이미지 삽입 완료 (image inserted): ${r.entry} (id=${r.itemId})\n저장 (saved): ${out}`;
+    const r = await insertHwpxImage(args.file_path, out, args.source_path, ext, args.width_mm);
+    const mm = (v: number) => (v / (7200 / 25.4)).toFixed(1);
+    return `이미지 삽입 완료 (image inserted): ${r.entry} (id=${r.itemId}, ${mm(r.width)}×${mm(r.height)} mm)\n저장 (saved): ${out}`;
   } catch (e) {
     return `이미지 삽입 오류 (insert image error): ${(e as Error).message}`;
   }
+}
+
+/**
+ * font_size is a point size (e.g. 12 → height 1200). Values above 200 are
+ * taken as HWP units (1pt = 100) so callers that already pass HWP units keep
+ * working.
+ */
+export function fontSizeToHwpUnits(size: number): number {
+  return size > 200 ? Math.round(size) : Math.round(size * 100);
 }
 
 export interface ApplyStyleArgs {
@@ -300,7 +316,7 @@ export async function applyHwpTextStyle(args: ApplyStyleArgs): Promise<string> {
   if (args.bold !== undefined) style.bold = args.bold;
   if (args.italic !== undefined) style.italic = args.italic;
   if (args.underline !== undefined) style.underline = args.underline;
-  if (args.font_size !== undefined) style.fontSize = args.font_size;
+  if (args.font_size !== undefined) style.fontSize = fontSizeToHwpUnits(args.font_size);
   try {
     const r = await applyHwpxTextStyle(args.file_path, out, args.target_text, style);
     if (r.retargeted === 0) return `대상 텍스트를 찾지 못했습니다 (target not found): ${args.target_text}`;

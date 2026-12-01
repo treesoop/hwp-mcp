@@ -248,8 +248,8 @@ HWP_MCP_CACHE_DIR=/path     # 캐시 위치
 |------|:---:|------|
 | `replace_hwp_text` | ✅ | 특정 문자열 찾아 바꾸기 |
 | `fill_hwp_template` | ✅ | `{{이름}}` 등 다중 자리표시자 |
-| `set_hwp_paragraph_text` | ✅ | N번째 문단 텍스트 통째 교체 |
-| `set_hwp_cell_text` | ✅ | 표 셀 (행, 열) 텍스트 직접 설정 |
+| `set_hwp_paragraph_text` | ✅ | N번째 본문 문단 텍스트 통째 교체 (문단에 든 표·그림·머리말은 유지) |
+| `set_hwp_cell_text` | ✅ | 표 셀 (행, 열) 텍스트 직접 설정 (빈 셀 포함) |
 | `set_hwp_field_value` | ✅ | 필드 값 설정 |
 
 ### 쓰기 — 구조 (9)
@@ -257,7 +257,7 @@ HWP_MCP_CACHE_DIR=/path     # 캐시 위치
 | 도구 | `.hwpx` | 설명 |
 |------|:---:|------|
 | `append_hwp_paragraph` | ✅ | 본문 끝에 새 문단 |
-| `delete_hwp_paragraph` | ✅ | N번째 문단 삭제 |
+| `delete_hwp_paragraph` | ✅ | N번째 본문 문단 삭제 |
 | `append_hwp_table_row` | ✅ | 표 마지막에 새 행 |
 | `delete_hwp_table_row` | ✅ | 표 행 삭제 |
 | `append_hwp_table_column` | ✅ | 표 끝에 새 열 (모든 행에) |
@@ -270,14 +270,14 @@ HWP_MCP_CACHE_DIR=/path     # 캐시 위치
 
 | 도구 | `.hwpx` | 설명 |
 |------|:---:|------|
-| `apply_hwp_text_style` | ✅ | 글자 색·볼드·이탤릭·밑줄·크기 (charPr 추가) |
-| `apply_hwp_paragraph_style` | ✅ | 문단 정렬·들여쓰기·줄간격 (paraPr 추가) |
+| `apply_hwp_text_style` | ✅ | 글자 색·볼드·이탤릭·밑줄·크기(pt) (기존 charPr 복제 후 추가) |
+| `apply_hwp_paragraph_style` | ✅ | 문단 정렬·들여쓰기·줄간격 (기존 paraPr 복제 후 추가) |
 
 ### 쓰기 — 이미지 / 표 / 신규 (4)
 
 | 도구 | `.hwpx` | 설명 |
 |------|:---:|------|
-| `insert_hwp_image` | ✅ | 새 이미지 추가 (BinData + manifest + `<hp:pic>`) |
+| `insert_hwp_image` | ✅ | 새 이미지 추가 (BinData + manifest + `<hp:pic>`, 원본 비율 유지·`width_mm`) |
 | `delete_hwp_image` | ✅ | BinData/ 엔트리 삭제 |
 | `insert_hwp_table` | ⚠️ | 새 OWPML 표 삽입 (실험적 — 파일 valid, rhwp 인식 비완전) |
 | `create_hwpx_document` | ✅ | 텍스트로 새 `.hwpx` 만들기 |
