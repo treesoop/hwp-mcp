@@ -385,13 +385,14 @@ const TOOLS = [
   {
     name: "insert_hwp_image",
     description:
-      "Insert a new image into an .hwpx — adds the file to BinData/, registers it in content.hpf, and appends a paragraph with an inline <hp:pic>. Args: file_path, source_path, ext (png/jpg/bmp/gif; auto from source_path if omitted), output_path (optional).",
+      "Insert a new image into an .hwpx — adds the file to BinData/, registers it in content.hpf, and appends a paragraph with an inline <hp:pic> at the end of the body. The picture keeps the image's aspect ratio; width_mm sets its width (default: the image's size at 96 dpi, capped to the text width). Args: file_path, source_path, ext (png/jpg/bmp/gif; auto from source_path if omitted), width_mm (optional), output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
         file_path: { type: "string" },
         source_path: { type: "string" },
         ext: { type: "string" },
+        width_mm: { type: "number" },
         output_path: { type: "string" },
       },
       required: ["file_path", "source_path"],

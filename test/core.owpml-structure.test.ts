@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import JSZip from "jszip";
@@ -13,7 +14,9 @@ import {
   setHwpCellText,
   setHwpParagraphText,
   fontSizeToHwpUnits,
+  insertHwpImage,
 } from "../src/tools/edit.js";
+import { imagePixelSize } from "../src/core/hwpx-mutate.js";
 
 // A synthetic .hwpx shaped like the files Hancom writes:
 //  - body paragraph 0 holds the section properties and a header control whose
@@ -268,5 +271,93 @@ describe("style tools write OWPML that Hancom reads", () => {
     const sec = await part(out, "Contents/section0.xml");
     const p2 = sliceSpan(sec, bodyParagraphs(sec)[2]);
     expect(p2).toContain(`paraPrIDRef="${items[items.length - 1][1]}"`);
+  });
+});
+
+/** A solid-colour RGB PNG of the given size. */
+function png(width: number, height: number): Buffer {
+  const crcTable = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc = (buf: Buffer) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const c = Buffer.alloc(4);
+    c.writeUInt32BE(crc(td));
+    return Buffer.concat([len, td, c]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr.set([8, 2, 0, 0, 0], 8);
+  const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(width * 3, 0x80)]);
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+describe("insertHwpImage", () => {
+  const wide = join(tmpdir(), `hwp-mcp-owpml-wide-${process.pid}.png`);
+  beforeAll(() => writeFileSync(wide, png(400, 100)));
+
+  it("reads pixel sizes", () => {
+    expect(imagePixelSize(png(400, 100))).toEqual({ width: 400, height: 100 });
+    expect(imagePixelSize(Buffer.from("not an image"))).toBeNull();
+  });
+
+  it("keeps the aspect ratio and writes the <hp:pic> layout Hancom uses", async () => {
+    const r = await insertHwpImage({ file_path: fix, source_path: wide, output_path: out });
+    expect(r).toMatch(/삽입|inserted/);
+    const sec = await part(out, "Contents/section0.xml");
+    expectBalanced(sec);
+    const pic = sec.match(/<hp:pic [\s\S]*?<\/hp:pic>/)![0];
+    const sz = pic.match(/<hp:sz width="(\d+)"[^>]*height="(\d+)"/)!;
+    expect(Number(sz[1]) / Number(sz[2])).toBeCloseTo(4, 2);
+    expect(Number(sz[1])).toBe(400 * 75); // natural size at 96 dpi, narrower than the text width
+    expect(pic).toContain("<hp:renderingInfo>");
+    expect(pic.indexOf("<hc:img ")).toBeLessThan(pic.indexOf("<hp:imgRect>"));
+    expect(pic).not.toContain("<hp:caption");
+    expect(pic).toContain('<hp:imgDim dimwidth="30000" dimheight="7500"/>');
+  });
+
+  it("gives the new picture an id no existing binary item uses", async () => {
+    // The document already holds image1.gif; the old code only looked for
+    // image1.png, reused id "image1", and Hancom Office quit on open.
+    const withGif = join(tmpdir(), `hwp-mcp-owpml-gif-${process.pid}.hwpx`);
+    const zip = await JSZip.loadAsync(readFileSync(fix));
+    zip.file("BinData/image1.gif", Buffer.from("GIF89a\x01\x00\x01\x00\x00\x00\x00;", "latin1"));
+    const hpf = await zip.file("Contents/content.hpf")!.async("string");
+    zip.file(
+      "Contents/content.hpf",
+      hpf.replace("</opf:manifest>", '<opf:item id="image1" href="BinData/image1.gif" media-type="image/gif" isEmbeded="1"/></opf:manifest>')
+    );
+    writeFileSync(withGif, await zip.generateAsync({ type: "uint8array" }));
+    await insertHwpImage({ file_path: withGif, source_path: wide, output_path: out });
+    rmSync(withGif);
+    const manifest = await part(out, "Contents/content.hpf");
+    const ids = [...manifest.matchAll(/<opf:item id="(image\d+)"/g)].map((m) => m[1]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain("image2");
+    expect(await part(out, "Contents/section0.xml")).toContain('binaryItemIDRef="image2"');
+  });
+
+  it("honours width_mm", async () => {
+    await insertHwpImage({ file_path: fix, source_path: wide, width_mm: 100, output_path: out });
+    const sec = await part(out, "Contents/section0.xml");
+    const sz = sec.match(/<hp:pic [\s\S]*?<hp:sz width="(\d+)"[^>]*height="(\d+)"/)!;
+    expect(Number(sz[1])).toBe(Math.round(100 * (7200 / 25.4)));
+    expect(Number(sz[2])).toBe(Math.round(Number(sz[1]) / 4));
   });
 });

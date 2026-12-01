@@ -277,7 +277,7 @@ HWP_MCP_CACHE_DIR=/path     # 캐시 위치
 
 | 도구 | `.hwpx` | 설명 |
 |------|:---:|------|
-| `insert_hwp_image` | ✅ | 새 이미지 추가 (BinData + manifest + `<hp:pic>`) |
+| `insert_hwp_image` | ✅ | 새 이미지 추가 (BinData + manifest + `<hp:pic>`, 원본 비율 유지·`width_mm`) |
 | `delete_hwp_image` | ✅ | BinData/ 엔트리 삭제 |
 | `insert_hwp_table` | ⚠️ | 새 OWPML 표 삽입 (실험적 — 파일 valid, rhwp 인식 비완전) |
 | `create_hwpx_document` | ✅ | 텍스트로 새 `.hwpx` 만들기 |

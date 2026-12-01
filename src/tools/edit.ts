@@ -253,6 +253,8 @@ export interface InsertImageArgs {
   file_path: string;
   source_path: string;
   ext?: string;
+  /** Picture width in mm; the height follows the image's aspect ratio. */
+  width_mm?: number;
   output_path?: string;
 }
 
@@ -266,13 +268,18 @@ export async function insertHwpImage(args: InsertImageArgs): Promise<string> {
     ? args.output_path
     : defaultOutput(args.file_path, "img-added");
   const allowedExts = new Set(["png", "jpg", "bmp", "gif"]);
-  const ext = (args.ext ?? extname(args.source_path).slice(1).toLowerCase()) as "png" | "jpg" | "bmp" | "gif";
+  const rawExt = (args.ext ?? extname(args.source_path).slice(1)).toLowerCase();
+  const ext = (rawExt === "jpeg" ? "jpg" : rawExt) as "png" | "jpg" | "bmp" | "gif";
   if (!allowedExts.has(ext)) {
     return `지원하지 않는 형식 (unsupported ext): .${ext}. png/jpg/bmp/gif 만 지원.`;
   }
+  if (args.width_mm !== undefined && !(args.width_mm > 0)) {
+    return `width_mm 는 0보다 커야 합니다 (width_mm must be > 0): ${args.width_mm}`;
+  }
   try {
-    const r = await insertHwpxImage(args.file_path, out, args.source_path, ext);
-    return `이미지 삽입 완료 (image inserted): ${r.entry} (id=${r.itemId})\n저장 (saved): ${out}`;
+    const r = await insertHwpxImage(args.file_path, out, args.source_path, ext, args.width_mm);
+    const mm = (v: number) => (v / (7200 / 25.4)).toFixed(1);
+    return `이미지 삽입 완료 (image inserted): ${r.entry} (id=${r.itemId}, ${mm(r.width)}×${mm(r.height)} mm)\n저장 (saved): ${out}`;
   } catch (e) {
     return `이미지 삽입 오류 (insert image error): ${(e as Error).message}`;
   }

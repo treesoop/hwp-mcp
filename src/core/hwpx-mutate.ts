@@ -553,26 +553,82 @@ export async function deleteHwpxTableColumn(
   return { removed: 1, rowsAffected: affected };
 }
 
+/** Pixel size of a PNG, JPEG, GIF or BMP, or null when it cannot be read. */
+export function imagePixelSize(bytes: Uint8Array): { width: number; height: number } | null {
+  const b = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (b.length >= 24 && b.readUInt32BE(0) === 0x89504e47) {
+    return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) }; // PNG IHDR
+  }
+  if (b.length >= 10 && b.toString("latin1", 0, 3) === "GIF") {
+    return { width: b.readUInt16LE(6), height: b.readUInt16LE(8) };
+  }
+  if (b.length >= 26 && b.toString("latin1", 0, 2) === "BM") {
+    return { width: Math.abs(b.readInt32LE(18)), height: Math.abs(b.readInt32LE(22)) };
+  }
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+    // JPEG: walk the segments up to a start-of-frame marker (SOF0..SOF15 except DHT/JPG/DAC).
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const marker = b[i + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+      const len = b.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: b.readUInt16BE(i + 7), height: b.readUInt16BE(i + 5) };
+      }
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
+/** HWP units per pixel at 96 dpi (7200 units per inch / 96). */
+const HWPUNIT_PER_PX = 75;
+const HWPUNIT_PER_MM = 7200 / 25.4;
+
+/** Body text width of the section (paper width minus left/right margins and gutter). */
+function bodyWidth(sectionXml: string): number | null {
+  const pagePr = sectionXml.match(/<hp:pagePr\b[^>]*>/)?.[0];
+  const margin = sectionXml.match(/<hp:margin\b[^>]*\/>/)?.[0];
+  if (!pagePr || !margin) return null;
+  const num = (tag: string, name: string) => Number(tag.match(new RegExp(`\\b${name}="(\\d+)"`))?.[1] ?? NaN);
+  const landscape = /landscape="NARROWLY"/.test(pagePr);
+  const paper = landscape ? num(pagePr, "height") : num(pagePr, "width");
+  const w = paper - num(margin, "left") - num(margin, "right") - (num(margin, "gutter") || 0);
+  return Number.isFinite(w) && w > 0 ? w : null;
+}
+
 /**
  * Insert a new image into an .hwpx by:
- *  1) adding the bytes as BinData/imgN.{ext}
+ *  1) adding the bytes as BinData/imageN.{ext}
  *  2) registering the entry in Contents/content.hpf manifest
  *  3) appending a new paragraph to section that contains an inline `<hp:pic>`
  *     referencing the new binary item
+ *
+ * The <hp:pic> follows the element layout Hancom itself writes (renderingInfo
+ * matrices, <hc:img> before <hp:imgRect>, no empty caption): the previous,
+ * shorter layout made Hancom Office quit while opening the file. The picture
+ * keeps the image's aspect ratio: width is `widthMm` if given, else the
+ * image's size at 96 dpi capped to the body text width.
  */
 export async function insertHwpxImage(
   inputPath: string,
   outputPath: string,
   imageSourcePath: string,
-  ext: "png" | "jpg" | "bmp" | "gif" = "png"
-): Promise<{ inserted: number; entry: string; itemId: string }> {
+  ext: "png" | "jpg" | "bmp" | "gif" = "png",
+  widthMm?: number
+): Promise<{ inserted: number; entry: string; itemId: string; width: number; height: number }> {
   const bytes = await readFile(inputPath);
   const zip = await JSZip.loadAsync(bytes);
   const imgBytes = await readFile(imageSourcePath);
 
   const existing = Object.keys(zip.files).filter((n) => n.startsWith("BinData/"));
+  const manifest = zip.files["Contents/content.hpf"] ? await zip.files["Contents/content.hpf"].async("string") : "";
   let n = 1;
-  while (existing.some((p) => p.endsWith(`/image${n}.${ext}`) || p.endsWith(`/img${n}.${ext}`))) n++;
+  while (
+    existing.some((p) => /\/(image|img)(\d+)\./.exec(p)?.[2] === String(n)) ||
+    manifest.includes(`id="image${n}"`)
+  ) n++;
   const entry = `BinData/image${n}.${ext}`;
   const itemId = `image${n}`;
   zip.file(entry, imgBytes);
@@ -586,42 +642,50 @@ export async function insertHwpxImage(
   const mime = mimeMap[ext];
 
   // Update manifest if present
-  const hpfFile = zip.files["Contents/content.hpf"];
-  if (hpfFile) {
-    let hpf = await hpfFile.async("string");
+  if (manifest) {
     const itemTag = `<opf:item id="${itemId}" href="${entry}" media-type="${mime}" isEmbeded="1"/>`;
-    if (!hpf.includes(`href="${entry}"`)) {
-      hpf = hpf.replace(/<\/opf:manifest>/, `${itemTag}</opf:manifest>`);
-      zip.file("Contents/content.hpf", hpf);
+    if (!manifest.includes(`href="${entry}"`)) {
+      zip.file("Contents/content.hpf", manifest.replace(/<\/opf:manifest>/, `${itemTag}</opf:manifest>`));
     }
   }
 
-  // Build a paragraph that contains a minimal <hp:pic> referencing the new item.
-  // Use 100x100 mm (about 28350x28350 hwpunit, 1mm = 283.5).
   const sectionName = Object.keys(zip.files).find((s) => /^Contents\/section\d+\.xml$/i.test(s))!;
   const xml = await zip.files[sectionName].async("string");
   const paras = bodyParagraphs(xml);
   const last = sliceSpan(xml, paras[paras.length - 1]);
   const charPrId = last.match(/charPrIDRef="(\d+)"/)?.[1] ?? "0";
   const paraAttrs = (last.match(/^<hp:p ([^>]*)>/)?.[1] ?? "").replace(/\s*id="\d+"\s*/, ` id="${freshId()}" `);
-  const w = 28350, h = 28350; // ~100mm × 100mm
+
+  // Size: keep the aspect ratio of the source image.
+  const px = imagePixelSize(imgBytes);
+  const dimW = px ? px.width * HWPUNIT_PER_PX : 28350;
+  const dimH = px ? px.height * HWPUNIT_PER_PX : 28350;
+  const maxW = bodyWidth(xml) ?? 42520;
+  const w = Math.round(widthMm ? widthMm * HWPUNIT_PER_MM : Math.min(dimW, maxW));
+  const h = Math.round((w * dimH) / dimW);
+  const zOrder = Math.max(-1, ...[...xml.matchAll(/\bzOrder="(\d+)"/g)].map((m) => Number(m[1]))) + 1;
+
   const pic =
-    `<hp:pic id="${freshId()}" zOrder="0" numberingType="PICTURE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="${freshId()}" reverse="0">` +
+    `<hp:pic id="${freshId()}" zOrder="${zOrder}" numberingType="PICTURE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="${freshId()}" reverse="0">` +
     `<hp:offset x="0" y="0"/>` +
     `<hp:orgSz width="${w}" height="${h}"/>` +
     `<hp:curSz width="${w}" height="${h}"/>` +
     `<hp:flip horizontal="0" vertical="0"/>` +
-    `<hp:rotationInfo angle="0" centerX="0" centerY="0" rotateimage="1"/>` +
-    `<hp:imgRect><hc:pt0 x="0" y="0"/><hc:pt1 x="${w}" y="0"/><hc:pt2 x="${w}" y="${h}"/><hc:pt3 x="0" y="${h}"/></hp:imgRect>` +
-    `<hp:imgClip left="0" right="${w}" top="0" bottom="${h}"/>` +
-    `<hp:inMargin left="0" right="0" top="0" bottom="0"/>` +
-    `<hp:imgDim dimwidth="${w}" dimheight="${h}"/>` +
+    `<hp:rotationInfo angle="0" centerX="${Math.round(w / 2)}" centerY="${Math.round(h / 2)}" rotateimage="1"/>` +
+    `<hp:renderingInfo>` +
+    `<hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>` +
+    `<hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>` +
+    `<hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>` +
+    `</hp:renderingInfo>` +
     `<hc:img binaryItemIDRef="${itemId}" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/>` +
+    `<hp:imgRect><hc:pt0 x="0" y="0"/><hc:pt1 x="${w}" y="0"/><hc:pt2 x="${w}" y="${h}"/><hc:pt3 x="0" y="${h}"/></hp:imgRect>` +
+    `<hp:imgClip left="0" right="${dimW}" top="0" bottom="${dimH}"/>` +
+    `<hp:inMargin left="0" right="0" top="0" bottom="0"/>` +
+    `<hp:imgDim dimwidth="${dimW}" dimheight="${dimH}"/>` +
     `<hp:effects/>` +
     `<hp:sz width="${w}" widthRelTo="ABSOLUTE" height="${h}" heightRelTo="ABSOLUTE" protect="0"/>` +
-    `<hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
+    `<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
     `<hp:outMargin left="0" right="0" top="0" bottom="0"/>` +
-    `<hp:caption side="LEFT" fullSz="0" width="0" gap="0" lastWidth="${w}"/>` +
     `</hp:pic>`;
   const newPara =
     `<hp:p ${paraAttrs}>` +
@@ -629,18 +693,8 @@ export async function insertHwpxImage(
     `</hp:p>`;
   const newXml = xml.replace(/<\/hs:sec>\s*$/, newPara + "</hs:sec>");
   zip.file(sectionName, newXml);
-
-  if (zip.files["mimetype"]) {
-    const mt = await zip.files["mimetype"].async("string");
-    zip.file("mimetype", mt, { compression: "STORE" });
-  }
-  const out = await zip.generateAsync({
-    type: "uint8array",
-    compression: "DEFLATE",
-    compressionOptions: { level: 6 },
-  });
-  await writeFile(outputPath, out);
-  return { inserted: 1, entry, itemId };
+  await saveZip(zip, outputPath);
+  return { inserted: 1, entry, itemId, width: w, height: h };
 }
 
 /**
