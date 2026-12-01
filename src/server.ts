@@ -264,7 +264,7 @@ const TOOLS = [
   {
     name: "delete_hwp_paragraph",
     description:
-      "Delete the Nth paragraph (0-based) from an .hwpx body. Args: file_path, index, output_path (optional).",
+      "Delete the Nth body paragraph (0-based) from an .hwpx. Paragraphs inside tables, headers/footers or text boxes are not counted; deleting a paragraph that holds a table removes the table. The paragraph holding the section properties (usually #0) cannot be deleted. Args: file_path, index, output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
@@ -308,7 +308,7 @@ const TOOLS = [
   {
     name: "set_hwp_paragraph_text",
     description:
-      "Replace the entire text of the Nth paragraph (0-based) in an .hwpx body with new text. The paragraph attributes (paraPr/style refs) are preserved; runs are collapsed into a single <hp:run> with the new text. Args: file_path, index, text, output_path (optional).",
+      "Replace the text of the Nth body paragraph (0-based) in an .hwpx. Paragraphs inside tables, headers/footers or text boxes are not counted (use set_hwp_cell_text for table cells). The paragraph attributes are preserved, and so are section properties, controls, tables and pictures anchored in the paragraph; only its own text runs are replaced by a single run. Args: file_path, index, text, output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
@@ -323,7 +323,7 @@ const TOOLS = [
   {
     name: "set_hwp_cell_text",
     description:
-      "Replace a single cell's text in a table inside an .hwpx. Args: file_path, table_index, row, col (all 0-based), text, output_path (optional).",
+      "Replace a single cell's text in a table inside an .hwpx (empty cells included). table_index follows read_hwp_tables; row/col are the Nth <hp:tr>/<hp:tc> (0-based). The cell's first paragraph receives the text, other text-only paragraphs in the cell are removed, and nested tables/pictures are kept. Args: file_path, table_index, row, col, text, output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {

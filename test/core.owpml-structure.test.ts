@@ -1,0 +1,196 @@
+import { describe, it, expect, beforeAll, afterEach } from "vitest";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import JSZip from "jszip";
+import { HwpDocument } from "@rhwp/core";
+import { initRhwp } from "../src/core/wasm-init.js";
+import { bodyParagraphs, bodyTables, findElements, sliceSpan } from "../src/core/owpml-scan.js";
+import {
+  deleteHwpParagraph,
+  setHwpCellText,
+  setHwpParagraphText,
+} from "../src/tools/edit.js";
+
+// A synthetic .hwpx shaped like the files Hancom writes:
+//  - body paragraph 0 holds the section properties and a header control whose
+//    body is another <hp:p> (so <hp:p> nests inside <hp:p>),
+//  - body paragraph 1 holds a 2x2 table; cell (0,1) is empty the way Hancom
+//    writes it (a bare <hp:run charPrIDRef="N"/>, no <hp:t>), and cell (1,1)
+//    holds a nested 1x1 table,
+//  - body paragraph 2 is plain text.
+const fix = join(tmpdir(), `hwp-mcp-owpml-${process.pid}.hwpx`);
+const out = join(tmpdir(), `hwp-mcp-owpml-out-${process.pid}.hwpx`);
+
+const P = (inner: string, paraPr = 0) =>
+  `<hp:p id="2147483648" paraPrIDRef="${paraPr}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${inner}</hp:p>`;
+const T = (text: string, charPr = 0) => `<hp:run charPrIDRef="${charPr}"><hp:t>${text}</hp:t></hp:run>`;
+const EMPTY_RUN = `<hp:run charPrIDRef="0"/>`;
+const LSEG = `<hp:linesegarray><hp:lineseg textpos="0" vertpos="0" vertsize="1000" textheight="1000" baseline="850" spacing="600" horzpos="0" horzsize="42520" flags="393216"/></hp:linesegarray>`;
+const cell = (row: number, col: number, body: string) =>
+  `<hp:tc name="" header="0" hasMargin="0" protect="0" editable="0" dirty="0" borderFillIDRef="2">` +
+  `<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">${body}</hp:subList>` +
+  `<hp:cellAddr colAddr="${col}" rowAddr="${row}"/><hp:cellSpan colSpan="1" rowSpan="1"/>` +
+  `<hp:cellSz width="21260" height="1282"/><hp:cellMargin left="510" right="510" top="141" bottom="141"/></hp:tc>`;
+const table = (rows: string[][], id: number) =>
+  `<hp:tbl id="${id}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="${rows.length}" colCnt="${rows[0].length}" cellSpacing="0" borderFillIDRef="2" noAdjust="0">` +
+  `<hp:sz width="42520" widthRelTo="ABSOLUTE" height="2564" heightRelTo="ABSOLUTE" protect="0"/>` +
+  `<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
+  `<hp:outMargin left="283" right="283" top="283" bottom="283"/><hp:inMargin left="510" right="510" top="141" bottom="141"/>` +
+  rows.map((r, ri) => `<hp:tr>${r.map((body, ci) => cell(ri, ci, body)).join("")}</hp:tr>`).join("") +
+  `</hp:tbl>`;
+const HEADER_CTRL =
+  `<hp:ctrl><hp:header id="1" applyPageType="BOTH">` +
+  `<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP" linkListIDRef="0" linkListNextIDRef="0" textWidth="42520" textHeight="4252" hasTextRef="0" hasNumRef="0">` +
+  P(T("머리말 텍스트") + LSEG) +
+  `</hp:subList></hp:header></hp:ctrl>`;
+// Hancom-style paraPr: margins and line spacing under <hp:switch>, with the
+// HwpUnitChar <hp:case> holding half of the <hp:default> margin values.
+const HANCOM_PARAPR = (id: number) =>
+  `<hh:paraPr id="${id}" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="0" suppressLineNumbers="0" checked="0">` +
+  `<hh:align horizontal="JUSTIFY" vertical="BASELINE"/><hh:heading type="NONE" idRef="0" level="0"/>` +
+  `<hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="BREAK_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>` +
+  `<hh:autoSpacing eAsianEng="0" eAsianNum="0"/>` +
+  `<hp:switch><hp:case hp:required-namespace="http://www.hancom.co.kr/hwpml/2016/HwpUnitChar">` +
+  `<hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="1752" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="424" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>` +
+  `<hh:lineSpacing type="PERCENT" value="165" unit="HWPUNIT"/></hp:case>` +
+  `<hp:default><hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="3504" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="848" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>` +
+  `<hh:lineSpacing type="PERCENT" value="165" unit="HWPUNIT"/></hp:default></hp:switch>` +
+  `<hh:border borderFillIDRef="2" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/></hh:paraPr>`;
+
+beforeAll(async () => {
+  await initRhwp();
+  const doc = HwpDocument.createEmpty();
+  doc.createBlankDocument();
+  doc.insertText(0, 0, 0, "첫 문단");
+  const base = doc.exportHwpx();
+  doc.free();
+
+  const zip = await JSZip.loadAsync(base);
+  let sec = await zip.file("Contents/section0.xml")!.async("string");
+  // Put a header control (with its own nested paragraph) into paragraph 0.
+  sec = sec.replace("</hp:ctrl></hp:run>", "</hp:ctrl>" + HEADER_CTRL + "</hp:run>");
+  const nested = table([[P(T("안쪽 표") + LSEG)]], 300);
+  const body =
+    P(
+      `<hp:run charPrIDRef="0">` +
+        table(
+          [
+            [P(T("이름") + LSEG), P(EMPTY_RUN + LSEG)],
+            [P(T("소속") + LSEG), P(`<hp:run charPrIDRef="0">${nested}</hp:run>`) + P(T("바깥 셀 둘째 문단"))],
+          ],
+          200
+        ) +
+        `</hp:run>` +
+        LSEG
+    ) + P(T("마지막 문단") + LSEG);
+  sec = sec.replace(/<\/hs:sec>\s*$/, body + "</hs:sec>");
+  zip.file("Contents/section0.xml", sec);
+
+  // Give the text runs a real-looking charPr to clone (id 1: 20pt, distinct
+  // border fill) and swap in a Hancom-style paraPr for paraPr 1.
+  let header = await zip.file("Contents/header.xml")!.async("string");
+  header = header.replace(
+    /<hh:charPr id="1"[^>]*>/,
+    (open) => open.replace(/height="\d+"/, 'height="2000"').replace(/borderFillIDRef="\d+"/, 'borderFillIDRef="7"')
+  );
+  header = header.replace(/<hh:paraPr id="1"[\s\S]*?<\/hh:paraPr>/, HANCOM_PARAPR(1));
+  zip.file("Contents/header.xml", header);
+  sec = sec.replace(T("마지막 문단"), T("마지막 문단", 1));
+  sec = sec.replace(P(T("마지막 문단", 1) + LSEG), P(T("마지막 문단", 1) + LSEG, 1));
+  zip.file("Contents/section0.xml", sec);
+  writeFileSync(fix, await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" }));
+});
+
+afterEach(() => {
+  if (existsSync(out)) rmSync(out);
+});
+
+async function part(file: string, name: string): Promise<string> {
+  return (await JSZip.loadAsync(readFileSync(file))).file(name)!.async("string");
+}
+
+/** Minimal well-formedness check: every start tag is closed in order. */
+function expectBalanced(xml: string): void {
+  const stack: string[] = [];
+  for (const m of xml.matchAll(/<(\/?)([\w:]+)[^>]*?(\/?)>/g)) {
+    const [, close, name, self] = m;
+    if (self) continue;
+    if (close) expect(stack.pop(), `unexpected </${name}>`).toBe(name);
+    else stack.push(name);
+  }
+  expect(stack).toEqual([]);
+}
+
+describe("owpml-scan", () => {
+  it("counts body paragraphs and body tables like rhwp does", async () => {
+    const sec = await part(fix, "Contents/section0.xml");
+    expect(bodyParagraphs(sec)).toHaveLength(3);
+    // the nested 1x1 table is not a body table
+    expect(bodyTables(sec)).toHaveLength(1);
+    expect(findElements(sec, "hp:tbl")).toHaveLength(2);
+    // paragraph 0 is the whole paragraph, header control included
+    const p0 = sliceSpan(sec, bodyParagraphs(sec)[0]);
+    expect(p0).toContain("<hp:secPr");
+    expect(p0).toContain("머리말 텍스트");
+    expect(p0.endsWith("</hp:p>")).toBe(true);
+  });
+});
+
+describe("paragraph edits on paragraphs that contain nested paragraphs", () => {
+  it("deletes a table paragraph as a whole and keeps the XML well-formed", async () => {
+    const r = await deleteHwpParagraph({ file_path: fix, index: 1, output_path: out });
+    expect(r).toMatch(/삭제|deleted/);
+    const sec = await part(out, "Contents/section0.xml");
+    expectBalanced(sec);
+    expect(sec).not.toContain("<hp:tbl");
+    expect(sec).toContain("마지막 문단");
+    expect(sec).toContain("머리말 텍스트");
+  });
+
+  it("refuses to delete the paragraph holding the section properties", async () => {
+    const r = await deleteHwpParagraph({ file_path: fix, index: 0, output_path: out });
+    expect(r).toMatch(/secPr/);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it("sets paragraph 0's text without dropping secPr or the header control", async () => {
+    await setHwpParagraphText({ file_path: fix, index: 0, text: "바뀐 첫 문단", output_path: out });
+    const sec = await part(out, "Contents/section0.xml");
+    expectBalanced(sec);
+    const p0 = sliceSpan(sec, bodyParagraphs(sec)[0]);
+    expect(p0).toContain("<hp:secPr");
+    expect(p0).toContain("머리말 텍스트");
+    expect(p0).toContain("바뀐 첫 문단");
+    expect(p0).not.toContain(">첫 문단<"); // the old text is gone
+  });
+
+  it("sets a table paragraph's text without dropping the table", async () => {
+    await setHwpParagraphText({ file_path: fix, index: 1, text: "표 앞 글", output_path: out });
+    const sec = await part(out, "Contents/section0.xml");
+    expectBalanced(sec);
+    expect(bodyTables(sec)).toHaveLength(1);
+    expect(sec).toContain("이름");
+    expect(sec).toContain("표 앞 글");
+  });
+});
+
+describe("setHwpCellText", () => {
+  it("fills an empty Hancom-style cell", async () => {
+    const r = await setHwpCellText({ file_path: fix, table_index: 0, row: 0, col: 1, text: "홍길동", output_path: out });
+    expect(r).toMatch(/설정|saved/);
+    const sec = await part(out, "Contents/section0.xml");
+    expectBalanced(sec);
+    expect(sec).toContain("<hp:t>홍길동</hp:t>");
+  });
+
+  it("replaces a cell's text but keeps a nested table, and ignores the nested table's rows", async () => {
+    await setHwpCellText({ file_path: fix, table_index: 0, row: 1, col: 1, text: "새 셀 글", output_path: out });
+    const sec = await part(out, "Contents/section0.xml");
+    expectBalanced(sec);
+    expect(sec).toContain("안쪽 표"); // nested table kept
+    expect(sec).toContain("새 셀 글");
+    expect(sec).not.toContain("바깥 셀 둘째 문단"); // text-only extra paragraph removed
+    expect(findElements(sec, "hp:tbl")).toHaveLength(2);
+  });
+});

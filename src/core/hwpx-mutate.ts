@@ -1,5 +1,17 @@
 import { readFile, writeFile } from "node:fs/promises";
 import JSZip from "jszip";
+import {
+  bodyParagraphs,
+  bodyTables,
+  findElements,
+  findTopLevelElements,
+  insideAny,
+  rowCells,
+  sliceSpan,
+  spliceSpan,
+  tableRows,
+  type Span,
+} from "./owpml-scan.js";
 
 export interface MutationResult {
   total: number;
@@ -156,8 +168,6 @@ export async function listHwpxBinDataEntries(inputPath: string): Promise<string[
 
 // ---------- Structured edits via XML clone-and-mutate ----------
 
-const PARA_REGEX = /<hp:p [^>]*>[\s\S]*?<\/hp:p>/g;
-
 async function loadSection(inputPath: string): Promise<{ zip: JSZip; sectionName: string; xml: string }> {
   const bytes = await readFile(inputPath);
   const zip = await JSZip.loadAsync(bytes);
@@ -185,15 +195,148 @@ function freshId(): string {
   return String(Math.floor(Math.random() * 4_000_000_000));
 }
 
+// ---------- Paragraph / cell text helpers ----------
+
+interface RunInfo {
+  /** Span of the run inside the paragraph's inner XML. */
+  span: Span;
+  charPr: string;
+  /** The run had direct <hp:t> children (text that belongs to this paragraph). */
+  hadText: boolean;
+  /** The run with its direct text removed, or null when nothing else is left. */
+  rest: string | null;
+}
+
+/**
+ * Split a paragraph body into its runs. A run's "direct" text is the <hp:t>
+ * nodes that are not inside a nested <hp:subList> (table cell, header/footer,
+ * text box, caption…); anything else in the run — section properties,
+ * controls, tables, pictures — is an object that must be preserved.
+ */
+function analyzeRuns(inner: string): RunInfo[] {
+  return findTopLevelElements(inner, "hp:run").map((span) => {
+    const runXml = sliceSpan(inner, span);
+    const open = runXml.match(/^<hp:run\b[^>]*?(\/?)>/);
+    if (!open) throw new Error("Malformed <hp:run>");
+    const charPr = open[0].match(/charPrIDRef="(\d+)"/)?.[1] ?? "0";
+    if (open[1] === "/") return { span, charPr, hadText: false, rest: null };
+    const body = runXml.slice(open[0].length, runXml.length - "</hp:run>".length);
+    const nested = findTopLevelElements(body, "hp:subList");
+    const texts = findElements(body, "hp:t").filter((t) => !insideAny(t.start, nested));
+    let stripped = body;
+    for (const t of [...texts].reverse()) stripped = spliceSpan(stripped, t, "");
+    const rest = stripped.trim() === "" ? null : open[0] + stripped + "</hp:run>";
+    return { span, charPr, hadText: texts.length > 0, rest };
+  });
+}
+
+function splitParagraph(para: string): { open: string; inner: string } {
+  const open = para.match(/^<hp:p\b[^>]*>/);
+  if (!open || !para.endsWith("</hp:p>")) throw new Error("Malformed <hp:p>");
+  return { open: open[0], inner: para.slice(open[0].length, para.length - "</hp:p>".length) };
+}
+
+const LINESEG_REGEX = /<hp:linesegarray\b[^>]*\/>|<hp:linesegarray\b[^>]*>[\s\S]*?<\/hp:linesegarray>/g;
+
+/**
+ * Replace a paragraph's own text with `text`, keeping everything else:
+ * section properties (<hp:secPr>), header/footer and other controls, tables,
+ * pictures, and the text inside them. The new text takes the place (and the
+ * charPr) of the paragraph's first text run. The paragraph's own line-layout
+ * cache (<hp:linesegarray>) is dropped so viewers re-flow it.
+ */
+export function replaceParagraphOwnText(para: string, text: string): string {
+  const { open, inner } = splitParagraph(para);
+  const runs = analyzeRuns(inner);
+  const charPr =
+    runs.find((r) => r.hadText)?.charPr ??
+    runs.find((r) => r.rest === null)?.charPr ??
+    runs[runs.length - 1]?.charPr ??
+    "0";
+  const newRun =
+    text === ""
+      ? `<hp:run charPrIDRef="${charPr}"/>`
+      : `<hp:run charPrIDRef="${charPr}"><hp:t>${xmlEscape(text)}</hp:t></hp:run>`;
+
+  let out = "";
+  let cursor = 0;
+  let inserted = false;
+  for (const r of runs) {
+    out += inner.slice(cursor, r.span.start).replace(LINESEG_REGEX, "");
+    if (r.rest !== null) out += r.rest; // object run: keep it, minus its own text
+    if (!inserted && (r.hadText || r.rest === null)) {
+      out += newRun;
+      inserted = true;
+    }
+    cursor = r.span.end;
+  }
+  if (!inserted) out += newRun;
+  out += inner.slice(cursor).replace(LINESEG_REGEX, "");
+  return open + out + "</hp:p>";
+}
+
+function paragraphHasObjects(para: string): boolean {
+  return analyzeRuns(splitParagraph(para).inner).some((r) => r.rest !== null);
+}
+
+/**
+ * Replace a table cell's text. The first paragraph receives `text`; further
+ * paragraphs are removed when they hold only text, or keep their objects
+ * (nested tables, pictures…) with their own text cleared.
+ *
+ * Works for empty cells too: Hancom writes an empty cell as a paragraph with a
+ * bare `<hp:run charPrIDRef="N"/>` and no <hp:t> at all.
+ */
+function replaceCellText(cellXml: string, text: string): string {
+  const sub = findTopLevelElements(cellXml, "hp:subList")[0];
+  if (!sub) {
+    // Not OWPML (cells always wrap their text in <hp:subList><hp:p>), but keep
+    // the old behaviour for such input: replace the first text node.
+    if (!/<hp:t>[^<]*<\/hp:t>/.test(cellXml)) throw new Error("Table cell has no <hp:subList>");
+    return cellXml.replace(/<hp:t>[^<]*<\/hp:t>/, `<hp:t>${xmlEscape(text)}</hp:t>`);
+  }
+  const paras = findTopLevelElements(cellXml, "hp:p", sub.start, sub.end);
+  if (paras.length === 0) throw new Error("Table cell has no paragraph");
+  let out = cellXml;
+  for (let i = paras.length - 1; i >= 0; i--) {
+    const p = sliceSpan(cellXml, paras[i]);
+    let replacement: string;
+    if (i === 0) replacement = replaceParagraphOwnText(p, text);
+    else replacement = paragraphHasObjects(p) ? replaceParagraphOwnText(p, "") : "";
+    out = spliceSpan(out, paras[i], replacement);
+  }
+  return out;
+}
+
+function tableAt(xml: string, tableIndex: number): Span {
+  const tables = bodyTables(xml);
+  if (tableIndex < 0 || tableIndex >= tables.length) {
+    throw new Error(`Table index out of range: ${tableIndex} (total ${tables.length})`);
+  }
+  return tables[tableIndex];
+}
+
+/** Clone a cell for a new row/column: new text, fresh ids, no stale layout cache. */
+function cloneCell(cellXml: string, text: string): string {
+  return replaceCellText(cellXml, text)
+    .replace(/id="\d+"/g, () => `id="${freshId()}"`)
+    .replace(LINESEG_REGEX, "");
+}
+
+// ---------- Paragraph edits ----------
+// Paragraph indices count body paragraphs only (direct children of <hs:sec>),
+// the same numbering rhwp uses. Paragraphs inside tables, headers/footers or
+// text boxes are not counted; use the cell tools for table contents.
+
 export async function appendHwpxParagraph(
   inputPath: string,
   outputPath: string,
   text: string
 ): Promise<{ inserted: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const matches = [...xml.matchAll(PARA_REGEX)];
-  if (matches.length === 0) throw new Error("No <hp:p> paragraph found in section to clone");
-  const last = matches[matches.length - 1][0];
+  const paras = bodyParagraphs(xml);
+  if (paras.length === 0) throw new Error("No <hp:p> paragraph found in section to clone");
+  const last = sliceSpan(xml, paras[paras.length - 1]);
   // Extract <hp:p> attributes (paraPrIDRef, styleIDRef, etc.) — keep them,
   // but build a minimal body to avoid cloning embedded secPr/linesegarray/etc.
   const openTagMatch = last.match(/^<hp:p ([^>]*)>/);
@@ -217,15 +360,26 @@ export async function deleteHwpxParagraph(
   index: number
 ): Promise<{ deleted: number; total: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const matches = [...xml.matchAll(PARA_REGEX)];
-  if (index < 0 || index >= matches.length) {
-    return { deleted: 0, total: matches.length };
+  const paras = bodyParagraphs(xml);
+  if (index < 0 || index >= paras.length) {
+    return { deleted: 0, total: paras.length };
   }
-  const target = matches[index][0];
-  const newXml = xml.replace(target, "");
+  const target = paras[index];
+  if (/<hp:secPr\b/.test(sliceSpan(xml, target))) {
+    throw new Error(
+      `Paragraph ${index} holds the section properties (<hp:secPr>: page size, margins, header/footer); ` +
+        "deleting it would break the document. Clear its text with set_hwp_paragraph_text instead."
+    );
+  }
+  const newXml = spliceSpan(xml, target, "");
   await writeSection(zip, sectionName, newXml, outputPath);
-  return { deleted: 1, total: matches.length };
+  return { deleted: 1, total: paras.length };
 }
+
+// ---------- Table edits ----------
+// Table indices follow read_hwp_tables: tables that are direct controls of body
+// paragraphs, in document order. Rows/cells are those of the addressed table
+// only — rows and cells of tables nested inside its cells are skipped.
 
 export async function appendHwpxTableRow(
   inputPath: string,
@@ -234,33 +388,20 @@ export async function appendHwpxTableRow(
   cells: string[]
 ): Promise<{ inserted: number; tableCols: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  // Find all <hp:tbl ...>...</hp:tbl>
-  const tblRegex = /<hp:tbl [^>]*>[\s\S]*?<\/hp:tbl>/g;
-  const tables = [...xml.matchAll(tblRegex)];
-  if (tableIndex < 0 || tableIndex >= tables.length) {
-    throw new Error(`Table index out of range: ${tableIndex} (found ${tables.length})`);
-  }
-  const tableXml = tables[tableIndex][0];
-  // Find the last <hp:tr ...>...</hp:tr>
-  const trRegex = /<hp:tr(?:\s[^>]*)?>[\s\S]*?<\/hp:tr>/g;
-  const trs = [...tableXml.matchAll(trRegex)];
-  if (trs.length === 0) throw new Error("No <hp:tr> found in target table");
-  const lastTr = trs[trs.length - 1][0];
-  // Count <hp:tc> in last row to know column count
-  const tcs = lastTr.match(/<hp:tc(?:\s[^>]*)?>/g) ?? [];
+  const table = tableAt(xml, tableIndex);
+  const rows = tableRows(xml, table);
+  if (rows.length === 0) throw new Error("No <hp:tr> found in target table");
+  const lastRow = rows[rows.length - 1];
+  const lastTr = sliceSpan(xml, lastRow);
+  const tcs = findTopLevelElements(lastTr, "hp:tc");
   const tableCols = tcs.length;
-  // Clone last row, replace each <hp:t>...</hp:t> with the next cell text
-  // (simplification: assume each <hp:tc> contains exactly one <hp:t>)
-  let cellIdx = 0;
-  const newTr = lastTr.replace(/<hp:t>[^<]*<\/hp:t>/g, () => {
-    const txt = cells[cellIdx] ?? "";
-    cellIdx++;
-    return `<hp:t>${xmlEscape(txt)}</hp:t>`;
-  })
-    .replace(/id="\d+"/g, () => `id="${freshId()}"`)
-    .replace(/<hp:linesegarray>[\s\S]*?<\/hp:linesegarray>/g, "");
-  const newTableXml = tableXml.replace(/<\/hp:tbl>\s*$/, newTr + "</hp:tbl>");
-  const newXml = xml.replace(tableXml, newTableXml);
+  // Clone the last row, putting the next cell text into each cell.
+  let newTr = lastTr;
+  for (let i = tcs.length - 1; i >= 0; i--) {
+    newTr = spliceSpan(newTr, tcs[i], cloneCell(sliceSpan(lastTr, tcs[i]), cells[i] ?? ""));
+  }
+  newTr = newTr.replace(/^<hp:tr\b[^>]*>/, (open) => open.replace(/id="\d+"/g, () => `id="${freshId()}"`));
+  const newXml = spliceSpan(xml, { start: lastRow.end, end: lastRow.end }, newTr);
   await writeSection(zip, sectionName, newXml, outputPath);
   return { inserted: 1, tableCols };
 }
@@ -272,22 +413,17 @@ export async function deleteHwpxTableRow(
   rowIndex: number
 ): Promise<{ deleted: number; remaining: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const tblRegex = /<hp:tbl [^>]*>[\s\S]*?<\/hp:tbl>/g;
-  const tables = [...xml.matchAll(tblRegex)];
+  const tables = bodyTables(xml);
   if (tableIndex < 0 || tableIndex >= tables.length) {
     return { deleted: 0, remaining: tables.length };
   }
-  const tableXml = tables[tableIndex][0];
-  const trRegex = /<hp:tr(?:\s[^>]*)?>[\s\S]*?<\/hp:tr>/g;
-  const trs = [...tableXml.matchAll(trRegex)];
-  if (rowIndex < 0 || rowIndex >= trs.length) {
-    return { deleted: 0, remaining: trs.length };
+  const rows = tableRows(xml, tables[tableIndex]);
+  if (rowIndex < 0 || rowIndex >= rows.length) {
+    return { deleted: 0, remaining: rows.length };
   }
-  const target = trs[rowIndex][0];
-  const newTableXml = tableXml.replace(target, "");
-  const newXml = xml.replace(tableXml, newTableXml);
+  const newXml = spliceSpan(xml, rows[rowIndex], "");
   await writeSection(zip, sectionName, newXml, outputPath);
-  return { deleted: 1, remaining: trs.length - 1 };
+  return { deleted: 1, remaining: rows.length - 1 };
 }
 
 export async function setHwpxFieldValue(
@@ -337,25 +473,17 @@ export async function setHwpxParagraphText(
   text: string
 ): Promise<{ replaced: number; total: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const matches = [...xml.matchAll(PARA_REGEX)];
-  if (index < 0 || index >= matches.length) {
-    return { replaced: 0, total: matches.length };
+  const paras = bodyParagraphs(xml);
+  if (index < 0 || index >= paras.length) {
+    return { replaced: 0, total: paras.length };
   }
-  const para = matches[index][0];
-  // Replace every <hp:t>...</hp:t> with one carrying the new text;
-  // collapse to a single <hp:run><hp:t>NEW</hp:t></hp:run> body inside the
-  // paragraph wrapper to avoid duplicating runs.
-  const open = para.match(/^<hp:p [^>]*>/)?.[0] ?? "<hp:p>";
-  const close = "</hp:p>";
-  const charPrMatch = para.match(/<hp:run [^>]*charPrIDRef="(\d+)"/);
-  const charPrId = charPrMatch ? charPrMatch[1] : "0";
-  const newPara =
-    open +
-    `<hp:run charPrIDRef="${charPrId}"><hp:t>${xmlEscape(text)}</hp:t></hp:run>` +
-    close;
-  const newXml = xml.replace(para, newPara);
+  // Only the paragraph's own text is replaced; section properties, controls,
+  // tables and pictures anchored in it are kept.
+  const target = paras[index];
+  const newPara = replaceParagraphOwnText(sliceSpan(xml, target), text);
+  const newXml = spliceSpan(xml, target, newPara);
   await writeSection(zip, sectionName, newXml, outputPath);
-  return { replaced: 1, total: matches.length };
+  return { replaced: 1, total: paras.length };
 }
 
 export async function setHwpxCellText(
@@ -367,28 +495,17 @@ export async function setHwpxCellText(
   text: string
 ): Promise<{ replaced: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const tblRegex = /<hp:tbl [^>]*>[\s\S]*?<\/hp:tbl>/g;
-  const tables = [...xml.matchAll(tblRegex)];
-  if (tableIndex < 0 || tableIndex >= tables.length) {
-    throw new Error(`Table index out of range: ${tableIndex} (total ${tables.length})`);
+  const table = tableAt(xml, tableIndex);
+  const rows = tableRows(xml, table);
+  if (rowIndex < 0 || rowIndex >= rows.length) {
+    throw new Error(`Row index out of range: ${rowIndex} (total ${rows.length})`);
   }
-  const tableXml = tables[tableIndex][0];
-  const trRegex = /<hp:tr(?:\s[^>]*)?>[\s\S]*?<\/hp:tr>/g;
-  const trs = [...tableXml.matchAll(trRegex)];
-  if (rowIndex < 0 || rowIndex >= trs.length) {
-    throw new Error(`Row index out of range: ${rowIndex} (total ${trs.length})`);
-  }
-  const trXml = trs[rowIndex][0];
-  const tcRegex = /<hp:tc(?:\s[^>]*)?>[\s\S]*?<\/hp:tc>/g;
-  const tcs = [...trXml.matchAll(tcRegex)];
+  const tcs = rowCells(xml, rows[rowIndex]);
   if (colIndex < 0 || colIndex >= tcs.length) {
     throw new Error(`Col index out of range: ${colIndex} (total ${tcs.length})`);
   }
-  const tcXml = tcs[colIndex][0];
-  const newTcXml = tcXml.replace(/<hp:t>[^<]*<\/hp:t>/, `<hp:t>${xmlEscape(text)}</hp:t>`);
-  const newTrXml = trXml.replace(tcXml, newTcXml);
-  const newTableXml = tableXml.replace(trXml, newTrXml);
-  const newXml = xml.replace(tableXml, newTableXml);
+  const cell = tcs[colIndex];
+  const newXml = spliceSpan(xml, cell, replaceCellText(sliceSpan(xml, cell), text));
   await writeSection(zip, sectionName, newXml, outputPath);
   return { replaced: 1 };
 }
@@ -400,31 +517,19 @@ export async function appendHwpxTableColumn(
   cellsTopToBottom: string[]
 ): Promise<{ inserted: number; rows: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const tblRegex = /<hp:tbl [^>]*>[\s\S]*?<\/hp:tbl>/g;
-  const tables = [...xml.matchAll(tblRegex)];
-  if (tableIndex < 0 || tableIndex >= tables.length) {
-    throw new Error(`Table index out of range: ${tableIndex} (total ${tables.length})`);
+  const table = tableAt(xml, tableIndex);
+  const rows = tableRows(xml, table);
+  let newXml = xml;
+  // Bottom-up, so the spans of earlier rows stay valid while splicing.
+  for (let r = rows.length - 1; r >= 0; r--) {
+    const tcs = rowCells(xml, rows[r]);
+    if (tcs.length === 0) continue;
+    const lastTc = tcs[tcs.length - 1];
+    const newTc = cloneCell(sliceSpan(xml, lastTc), cellsTopToBottom[r] ?? "");
+    newXml = spliceSpan(newXml, { start: lastTc.end, end: lastTc.end }, newTc);
   }
-  const tableXml = tables[tableIndex][0];
-  const trRegex = /<hp:tr(?:\s[^>]*)?>[\s\S]*?<\/hp:tr>/g;
-  const trs = [...tableXml.matchAll(trRegex)];
-  let newTableXml = tableXml;
-  for (let r = 0; r < trs.length; r++) {
-    const trXml = trs[r][0];
-    const tcMatches = [...trXml.matchAll(/<hp:tc(?:\s[^>]*)?>[\s\S]*?<\/hp:tc>/g)];
-    if (tcMatches.length === 0) continue;
-    const lastTc = tcMatches[tcMatches.length - 1][0];
-    const cellText = cellsTopToBottom[r] ?? "";
-    const newTc = lastTc
-      .replace(/<hp:t>[^<]*<\/hp:t>/g, `<hp:t>${xmlEscape(cellText)}</hp:t>`)
-      .replace(/id="\d+"/g, () => `id="${freshId()}"`)
-      .replace(/<hp:linesegarray>[\s\S]*?<\/hp:linesegarray>/g, "");
-    const newTrXml = trXml.replace(/<\/hp:tr>\s*$/, newTc + "</hp:tr>");
-    newTableXml = newTableXml.replace(trXml, newTrXml);
-  }
-  const newXml = xml.replace(tableXml, newTableXml);
   await writeSection(zip, sectionName, newXml, outputPath);
-  return { inserted: trs.length, rows: trs.length };
+  return { inserted: rows.length, rows: rows.length };
 }
 
 export async function deleteHwpxTableColumn(
@@ -434,26 +539,16 @@ export async function deleteHwpxTableColumn(
   colIndex: number
 ): Promise<{ removed: number; rowsAffected: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const tblRegex = /<hp:tbl [^>]*>[\s\S]*?<\/hp:tbl>/g;
-  const tables = [...xml.matchAll(tblRegex)];
-  if (tableIndex < 0 || tableIndex >= tables.length) {
-    throw new Error(`Table index out of range: ${tableIndex}`);
-  }
-  const tableXml = tables[tableIndex][0];
-  const trRegex = /<hp:tr(?:\s[^>]*)?>[\s\S]*?<\/hp:tr>/g;
-  const trs = [...tableXml.matchAll(trRegex)];
-  let newTableXml = tableXml;
+  const table = tableAt(xml, tableIndex);
+  const rows = tableRows(xml, table);
+  let newXml = xml;
   let affected = 0;
-  for (let r = 0; r < trs.length; r++) {
-    const trXml = trs[r][0];
-    const tcMatches = [...trXml.matchAll(/<hp:tc(?:\s[^>]*)?>[\s\S]*?<\/hp:tc>/g)];
-    if (colIndex < 0 || colIndex >= tcMatches.length) continue;
-    const target = tcMatches[colIndex][0];
-    const newTrXml = trXml.replace(target, "");
-    newTableXml = newTableXml.replace(trXml, newTrXml);
+  for (let r = rows.length - 1; r >= 0; r--) {
+    const tcs = rowCells(xml, rows[r]);
+    if (colIndex < 0 || colIndex >= tcs.length) continue;
+    newXml = spliceSpan(newXml, tcs[colIndex], "");
     affected++;
   }
-  const newXml = xml.replace(tableXml, newTableXml);
   await writeSection(zip, sectionName, newXml, outputPath);
   return { removed: 1, rowsAffected: affected };
 }
@@ -505,8 +600,8 @@ export async function insertHwpxImage(
   // Use 100x100 mm (about 28350x28350 hwpunit, 1mm = 283.5).
   const sectionName = Object.keys(zip.files).find((s) => /^Contents\/section\d+\.xml$/i.test(s))!;
   const xml = await zip.files[sectionName].async("string");
-  const matches = [...xml.matchAll(PARA_REGEX)];
-  const last = matches[matches.length - 1][0];
+  const paras = bodyParagraphs(xml);
+  const last = sliceSpan(xml, paras[paras.length - 1]);
   const charPrId = last.match(/charPrIDRef="(\d+)"/)?.[1] ?? "0";
   const paraAttrs = (last.match(/^<hp:p ([^>]*)>/)?.[1] ?? "").replace(/\s*id="\d+"\s*/, ` id="${freshId()}" `);
   const w = 28350, h = 28350; // ~100mm × 100mm
@@ -628,13 +723,13 @@ export async function applyHwpxParaStyle(
   // Retarget the Nth paragraph
   const sectionName = Object.keys(zip.files).find((n) => /^Contents\/section\d+\.xml$/i.test(n))!;
   const xml = await zip.files[sectionName].async("string");
-  const matches = [...xml.matchAll(PARA_REGEX)];
-  if (paragraphIndex < 0 || paragraphIndex >= matches.length) {
+  const paras = bodyParagraphs(xml);
+  if (paragraphIndex < 0 || paragraphIndex >= paras.length) {
     return { retargeted: 0, paraPrId: newId };
   }
-  const target = matches[paragraphIndex][0];
-  const retargeted = target.replace(/paraPrIDRef="\d+"/, `paraPrIDRef="${newId}"`);
-  const newXml = xml.replace(target, retargeted);
+  const target = paras[paragraphIndex];
+  const retargeted = sliceSpan(xml, target).replace(/paraPrIDRef="\d+"/, `paraPrIDRef="${newId}"`);
+  const newXml = spliceSpan(xml, target, retargeted);
   zip.file(sectionName, newXml);
 
   if (zip.files["mimetype"]) {
@@ -662,8 +757,8 @@ export async function insertHwpxTable(
   rows: string[][]
 ): Promise<{ inserted: number; rows: number; cols: number }> {
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const matches = [...xml.matchAll(PARA_REGEX)];
-  const last = matches[matches.length - 1]?.[0] ?? "";
+  const paras = bodyParagraphs(xml);
+  const last = paras.length > 0 ? sliceSpan(xml, paras[paras.length - 1]) : "";
   const charPrId = last.match(/charPrIDRef="(\d+)"/)?.[1] ?? "0";
   const paraAttrs = (last.match(/^<hp:p ([^>]*)>/)?.[1] ?? "").replace(/\s*id="\d+"\s*/, ` id="${freshId()}" `);
 
@@ -719,45 +814,32 @@ export async function mergeHwpxCellsVertical(
 ): Promise<{ merged: number }> {
   if (rowCount < 2) throw new Error("rowCount must be >= 2");
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const tblRegex = /<hp:tbl [^>]*>[\s\S]*?<\/hp:tbl>/g;
-  const tables = [...xml.matchAll(tblRegex)];
-  if (tableIndex < 0 || tableIndex >= tables.length) {
-    throw new Error(`Table index out of range: ${tableIndex}`);
-  }
-  const tableXml = tables[tableIndex][0];
-  const trRegex = /<hp:tr(?:\s[^>]*)?>[\s\S]*?<\/hp:tr>/g;
-  const trs = [...tableXml.matchAll(trRegex)];
+  const table = tableAt(xml, tableIndex);
+  const trs = tableRows(xml, table);
   if (rowStart < 0 || rowStart + rowCount > trs.length) {
     throw new Error(`Row merge range out of bounds: ${rowStart}..${rowStart + rowCount - 1}`);
   }
-  let newTableXml = tableXml;
-  // First row: set rowSpan on the cell at colIndex
-  const firstTr = trs[rowStart][0];
-  const firstTcs = [...firstTr.matchAll(/<hp:tc(?:\s[^>]*)?>[\s\S]*?<\/hp:tc>/g)];
+  const firstTcs = rowCells(xml, trs[rowStart]);
   if (colIndex < 0 || colIndex >= firstTcs.length) {
     throw new Error(`Col index out of bounds: ${colIndex}`);
   }
-  const firstTc = firstTcs[colIndex][0];
+  let newXml = xml;
+  // Subsequent rows (bottom-up, so earlier spans stay valid): remove the cell at colIndex
+  for (let i = rowCount - 1; i >= 1; i--) {
+    const tcs = rowCells(xml, trs[rowStart + i]);
+    if (colIndex < tcs.length) newXml = spliceSpan(newXml, tcs[colIndex], "");
+  }
+  // First row: set rowSpan on the cell at colIndex
+  const firstTc = sliceSpan(xml, firstTcs[colIndex]);
   let mergedFirst: string;
-  if (/rowSpan="\d+"/.test(firstTc)) {
+  if (/^<hp:tc\b[^>]*rowSpan="\d+"/.test(firstTc)) {
     mergedFirst = firstTc.replace(/rowSpan="\d+"/, `rowSpan="${rowCount}"`);
   } else if (/^<hp:tc\s/.test(firstTc)) {
     mergedFirst = firstTc.replace(/^<hp:tc /, `<hp:tc rowSpan="${rowCount}" `);
   } else {
     mergedFirst = firstTc.replace(/^<hp:tc>/, `<hp:tc rowSpan="${rowCount}">`);
   }
-  const newFirstTr = firstTr.replace(firstTc, mergedFirst);
-  newTableXml = newTableXml.replace(firstTr, newFirstTr);
-  // Subsequent rows: remove the cell at colIndex
-  for (let i = 1; i < rowCount; i++) {
-    const trXml = trs[rowStart + i][0];
-    const tcs = [...trXml.matchAll(/<hp:tc(?:\s[^>]*)?>[\s\S]*?<\/hp:tc>/g)];
-    if (colIndex < tcs.length) {
-      const newTr = trXml.replace(tcs[colIndex][0], "");
-      newTableXml = newTableXml.replace(trXml, newTr);
-    }
-  }
-  const newXml = xml.replace(tableXml, newTableXml);
+  newXml = spliceSpan(newXml, firstTcs[colIndex], mergedFirst);
   await writeSection(zip, sectionName, newXml, outputPath);
   return { merged: rowCount };
 }
@@ -777,38 +859,28 @@ export async function mergeHwpxCellsHorizontal(
 ): Promise<{ merged: number }> {
   if (colCount < 2) throw new Error("colCount must be >= 2");
   const { zip, sectionName, xml } = await loadSection(inputPath);
-  const tblRegex = /<hp:tbl [^>]*>[\s\S]*?<\/hp:tbl>/g;
-  const tables = [...xml.matchAll(tblRegex)];
-  if (tableIndex < 0 || tableIndex >= tables.length) {
-    throw new Error(`Table index out of range: ${tableIndex}`);
-  }
-  const tableXml = tables[tableIndex][0];
-  const trRegex = /<hp:tr(?:\s[^>]*)?>[\s\S]*?<\/hp:tr>/g;
-  const trs = [...tableXml.matchAll(trRegex)];
+  const table = tableAt(xml, tableIndex);
+  const trs = tableRows(xml, table);
   if (rowIndex < 0 || rowIndex >= trs.length) {
     throw new Error(`Row index out of range: ${rowIndex}`);
   }
-  const trXml = trs[rowIndex][0];
-  const tcMatches = [...trXml.matchAll(/<hp:tc(?:\s[^>]*)?>[\s\S]*?<\/hp:tc>/g)];
-  if (colStart < 0 || colStart + colCount > tcMatches.length) {
+  const tcs = rowCells(xml, trs[rowIndex]);
+  if (colStart < 0 || colStart + colCount > tcs.length) {
     throw new Error(`Column merge range out of bounds: ${colStart}..${colStart + colCount - 1}`);
   }
-  const firstTc = tcMatches[colStart][0];
+  let newXml = xml;
+  for (let i = colCount - 1; i >= 1; i--) newXml = spliceSpan(newXml, tcs[colStart + i], "");
+  const firstTc = sliceSpan(xml, tcs[colStart]);
   // Add or update colSpan on the first <hp:tc>
   let mergedFirst: string;
-  if (/colSpan="\d+"/.test(firstTc)) {
+  if (/^<hp:tc\b[^>]*colSpan="\d+"/.test(firstTc)) {
     mergedFirst = firstTc.replace(/colSpan="\d+"/, `colSpan="${colCount}"`);
   } else if (/^<hp:tc\s/.test(firstTc)) {
     mergedFirst = firstTc.replace(/^<hp:tc /, `<hp:tc colSpan="${colCount}" `);
   } else {
     mergedFirst = firstTc.replace(/^<hp:tc>/, `<hp:tc colSpan="${colCount}">`);
   }
-  let newTrXml = trXml.replace(firstTc, mergedFirst);
-  for (let i = 1; i < colCount; i++) {
-    newTrXml = newTrXml.replace(tcMatches[colStart + i][0], "");
-  }
-  const newTableXml = tableXml.replace(trXml, newTrXml);
-  const newXml = xml.replace(tableXml, newTableXml);
+  newXml = spliceSpan(newXml, tcs[colStart], mergedFirst);
   await writeSection(zip, sectionName, newXml, outputPath);
   return { merged: colCount };
 }
