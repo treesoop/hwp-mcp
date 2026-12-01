@@ -217,10 +217,12 @@ describe("applyHwpTextStyle", () => {
     expect(r).toMatch(/적용|applied/);
     const zip = await JSZip.loadAsync(readFileSync(tmpOut));
     const header = await zip.file("Contents/header.xml")!.async("string");
-    // New charPr id=1 should exist
+    // New charPr id=1 should exist. OWPML keeps the colour in the textColor
+    // attribute and bold as an empty <hh:bold/> child element.
     expect(header).toContain('id="1"');
-    expect(header).toContain('val="#FF0000"');
-    expect(header).toContain('bold="1"');
+    expect(header).toContain('textColor="#FF0000"');
+    expect(header).toContain("<hh:bold/>");
+    expect(header).not.toContain('bold="1"');
     const sec = await zip.file("Contents/section0.xml")!.async("string");
     // The matching run should now point to charPrIDRef="1"
     expect(sec).toMatch(/charPrIDRef="1"[^>]*>[^<]*<hp:t>스타일 대상/);

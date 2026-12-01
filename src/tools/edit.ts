@@ -278,6 +278,15 @@ export async function insertHwpImage(args: InsertImageArgs): Promise<string> {
   }
 }
 
+/**
+ * font_size is a point size (e.g. 12 → height 1200). Values above 200 are
+ * taken as HWP units (1pt = 100) so callers that already pass HWP units keep
+ * working.
+ */
+export function fontSizeToHwpUnits(size: number): number {
+  return size > 200 ? Math.round(size) : Math.round(size * 100);
+}
+
 export interface ApplyStyleArgs {
   file_path: string;
   target_text: string;
@@ -300,7 +309,7 @@ export async function applyHwpTextStyle(args: ApplyStyleArgs): Promise<string> {
   if (args.bold !== undefined) style.bold = args.bold;
   if (args.italic !== undefined) style.italic = args.italic;
   if (args.underline !== undefined) style.underline = args.underline;
-  if (args.font_size !== undefined) style.fontSize = args.font_size;
+  if (args.font_size !== undefined) style.fontSize = fontSizeToHwpUnits(args.font_size);
   try {
     const r = await applyHwpxTextStyle(args.file_path, out, args.target_text, style);
     if (r.retargeted === 0) return `대상 텍스트를 찾지 못했습니다 (target not found): ${args.target_text}`;

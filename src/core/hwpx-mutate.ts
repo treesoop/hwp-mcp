@@ -645,14 +645,15 @@ export async function insertHwpxImage(
 
 /**
  * Apply a charPr-style change to a text occurrence. Strategy:
- *  1) Inspect Contents/header.xml to count existing charPr definitions.
- *  2) Append a new <hh:charPr id="N">…</hh:charPr> with the desired props
- *     (color, bold, italic, fontSize) as a copy of charPr id=0 mutated.
- *  3) Replace the first <hp:run charPrIDRef="…"><hp:t>TARGET</hp:t></hp:run>
- *     with <hp:run charPrIDRef="N"><hp:t>TARGET</hp:t></hp:run>.
+ *  1) Find the first <hp:run charPrIDRef="…"> whose <hp:t> contains TARGET.
+ *  2) Clone *that run's* charPr in Contents/header.xml (so its font, size and
+ *     colour are kept), change only the requested properties, and append the
+ *     clone as a new <hh:charPr id="N"> at the end of <hh:charProperties>,
+ *     keeping itemCnt in sync.
+ *  3) Point the run at charPr N.
  *
- * Returns the number of runs successfully retargeted (0 or 1) — best-effort
- * since OWPML charPr structure varies.
+ * Returns the number of runs retargeted (0 or 1). The whole run is restyled,
+ * not just the matched substring.
  */
 export interface TextStyle {
   color?: string;          // 6-digit hex e.g. "FF0000"
@@ -671,67 +672,163 @@ export interface ParaStyle {
   lineSpacing?: number;
 }
 
-export async function applyHwpxParaStyle(
-  inputPath: string,
-  outputPath: string,
-  paragraphIndex: number,
-  style: ParaStyle
-): Promise<{ retargeted: number; paraPrId: string }> {
-  const bytes = await readFile(inputPath);
-  const zip = await JSZip.loadAsync(bytes);
-  const headerName = Object.keys(zip.files).find((n) => /^Contents\/header\.xml$/i.test(n));
-  if (!headerName) throw new Error("Contents/header.xml missing — cannot edit paraPr");
-  let header = await zip.files[headerName].async("string");
+// ---------- header.xml style lists (<hh:charProperties>, <hh:paraProperties>) ----------
 
-  const paraPrRegex = /<hh:paraPr [^>]*>[\s\S]*?<\/hh:paraPr>|<hh:paraPr [^/]*\/>/g;
-  const all = [...header.matchAll(paraPrRegex)];
-  if (all.length === 0) throw new Error("No <hh:paraPr> found in header.xml");
-  const baseParaPr = all[0][0];
-  const baseId = baseParaPr.match(/id="(\d+)"/)?.[1] ?? "0";
-  const maxId = Math.max(...all.map((m) => Number(m[0].match(/id="(\d+)"/)?.[1] ?? 0)));
-  const newId = String(maxId + 1);
+function styleIdOf(item: string): string | undefined {
+  return item.match(/^<[^>]*?\bid="(\d+)"/)?.[1];
+}
 
-  // Mutate
-  let mutated = baseParaPr.replace(/id="\d+"/, `id="${newId}"`);
+interface StyleList {
+  items: string[];
+  /** Offset right after the last item: where a new item is appended. */
+  insertAt: number;
+  /** The list element (<hh:charProperties> / <hh:paraProperties>), if any. */
+  list?: Span;
+}
+
+/**
+ * Locate a style list in header.xml. OWPML uses <hh:charProperties> and
+ * <hh:paraProperties> (with an itemCnt attribute); other list names are
+ * accepted for hand-built files, and a header without a list element falls
+ * back to its bare items.
+ */
+function styleList(header: string, listTags: string[], itemTag: string): StyleList {
+  for (const tag of listTags) {
+    const list = findTopLevelElements(header, tag)[0];
+    if (!list) continue;
+    const spans = findTopLevelElements(header, itemTag, list.start, list.end);
+    if (spans.length === 0) continue;
+    return {
+      items: spans.map((sp) => sliceSpan(header, sp)),
+      insertAt: spans[spans.length - 1].end,
+      list,
+    };
+  }
+  const spans = findTopLevelElements(header, itemTag);
+  if (spans.length === 0) throw new Error(`No <${itemTag}> found in header.xml`);
+  return { items: spans.map((sp) => sliceSpan(header, sp)), insertAt: spans[spans.length - 1].end };
+}
+
+/**
+ * Append `item` after the last item of the list and keep the list's itemCnt
+ * in sync. Appending (rather than inserting after id 0) keeps the list in id
+ * order.
+ */
+function appendStyle(header: string, sl: StyleList, item: string): string {
+  let out = header.slice(0, sl.insertAt) + item + header.slice(sl.insertAt);
+  if (sl.list) {
+    const open = out.slice(sl.list.start).match(/^<[^>]*>/)![0];
+    const counted = open.replace(/(\bitemCnt=")\d+(")/, `$1${sl.items.length + 1}$2`);
+    out = out.slice(0, sl.list.start) + counted + out.slice(sl.list.start + open.length);
+  }
+  return out;
+}
+
+/** <x a="1"/> → <x a="1"></x>, so children can be added. */
+function expandSelfClosing(item: string): string {
+  const m = item.match(/^<([\w:]+)\b([^>]*?)\/>$/);
+  return m ? `<${m[1]}${m[2]}></${m[1]}>` : item;
+}
+
+function setOpenTagAttr(xml: string, name: string, value: string): string {
+  const open = xml.match(/^<[^>]*>/)![0];
+  const re = new RegExp(`\\s${name}="[^"]*"`);
+  const newOpen = re.test(open)
+    ? open.replace(re, ` ${name}="${value}"`)
+    : open.replace(/^(<[\w:]+)/, `$1 ${name}="${value}"`);
+  return newOpen + xml.slice(open.length);
+}
+
+function dropOpenTagAttr(xml: string, name: string): string {
+  const open = xml.match(/^<[^>]*>/)![0];
+  return open.replace(new RegExp(`\\s${name}="[^"]*"`, "g"), "") + xml.slice(open.length);
+}
+
+/** Insert `el` right after the first element matching one of `anchors`, else before `fallbackBefore`. */
+function insertAfterFirst(xml: string, anchors: RegExp[], el: string, fallbackBefore: RegExp): string {
+  for (const a of anchors) {
+    const m = a.exec(xml);
+    if (m) return xml.slice(0, m.index + m[0].length) + el + xml.slice(m.index + m[0].length);
+  }
+  const at = xml.search(fallbackBefore);
+  return at >= 0 ? xml.slice(0, at) + el + xml.slice(at) : xml;
+}
+
+// OWPML <hh:charPr> children, in schema order:
+//   fontRef, ratio, spacing, relSz, offset, italic, bold, underline, strikeout,
+//   outline, shadow, emboss, engrave, supscript, subscript
+// Bold and italic are empty child elements (<hh:bold/>, <hh:italic/>), not attributes.
+function setCharFlag(charPr: string, flag: "bold" | "italic", on: boolean): string {
+  const x = charPr.replace(new RegExp(`<hh:${flag}\\b[^>]*/>`, "g"), "");
+  if (!on) return x;
+  const anchors =
+    flag === "bold" ? [/<hh:italic\b[^>]*\/>/, /<hh:offset\b[^>]*\/>/] : [/<hh:offset\b[^>]*\/>/];
+  return insertAfterFirst(x, anchors, `<hh:${flag}/>`, /<hh:underline\b|<\/hh:charPr>/);
+}
+
+function setUnderline(charPr: string, on: boolean): string {
+  const type = on ? "BOTTOM" : "NONE";
+  if (/<hh:underline\b/.test(charPr)) {
+    return charPr.replace(/(<hh:underline\b[^>]*?\btype=")[^"]*(")/, `$1${type}$2`);
+  }
+  if (!on) return charPr;
+  return insertAfterFirst(
+    charPr,
+    [/<hh:bold\b[^>]*\/>/, /<hh:italic\b[^>]*\/>/, /<hh:offset\b[^>]*\/>/],
+    `<hh:underline type="BOTTOM" shape="SOLID" color="#000000"/>`,
+    /<\/hh:charPr>/
+  );
+}
+
+function restyleCharPr(base: string, newId: string, style: TextStyle): string {
+  let x = setOpenTagAttr(base, "id", newId);
+  // OWPML has no bold/italic attributes; drop any an older hwp-mcp wrote.
+  x = dropOpenTagAttr(dropOpenTagAttr(x, "bold"), "italic");
+  if (style.color) x = setOpenTagAttr(x, "textColor", `#${style.color.toUpperCase()}`);
+  if (style.fontSize) x = setOpenTagAttr(x, "height", String(Math.round(style.fontSize)));
+  if (style.italic !== undefined) x = setCharFlag(x, "italic", style.italic);
+  if (style.bold !== undefined) x = setCharFlag(x, "bold", style.bold);
+  if (style.underline !== undefined) x = setUnderline(x, style.underline);
+  return x;
+}
+
+// Hancom writes each paragraph margin twice, under <hp:switch>: the
+// <hp:case hp:required-namespace="…/HwpUnitChar"> branch holds the value in
+// HWP units (what Hancom shows: intent 1000 → 10pt), and <hp:default> holds
+// twice that number for readers without that namespace (e.g. -744 vs -1488).
+// Keep both branches consistent. Files without the switch (rhwp writes
+// <hh:intent unit=… value=…> directly) get the value as is.
+function setParaMargin(paraPr: string, child: string, value: number): string {
+  const set = (block: string, v: number) =>
+    block.replace(new RegExp(`(<h[ch]:${child}\\b[^>]*?\\bvalue=")-?\\d+(")`, "g"), `$1${v}$2`);
+  if (!/<hp:switch\b/.test(paraPr)) return set(paraPr, value);
+  return paraPr
+    .replace(/<hp:case\b[^>]*>[\s\S]*?<\/hp:case>/g, (b) =>
+      set(b, /HwpUnitChar/.test(b.match(/^<hp:case\b[^>]*>/)![0]) ? value : value * 2)
+    )
+    .replace(/<hp:default>[\s\S]*?<\/hp:default>/g, (b) => set(b, value * 2));
+}
+
+function restyleParaPr(base: string, newId: string, style: ParaStyle): string {
+  let x = setOpenTagAttr(base, "id", newId);
+  // OWPML has no align/indent attributes on <hh:paraPr>; drop any an older hwp-mcp wrote.
+  x = dropOpenTagAttr(dropOpenTagAttr(x, "align"), "indent");
   if (style.align) {
-    if (/<hh:align [^>]*\/>/.test(mutated)) {
-      mutated = mutated.replace(
-        /<hh:align [^>]*\/>/,
-        `<hh:align horizontal="${style.align}" vertical="BASELINE"/>`
-      );
-    } else if (/horizontal="[^"]*"/.test(mutated)) {
-      mutated = mutated.replace(/horizontal="[^"]*"/, `horizontal="${style.align}"`);
-    } else {
-      // Inject as attribute on the paraPr
-      mutated = mutated.replace(
-        /<hh:paraPr /,
-        `<hh:paraPr align="${style.align}" `
-      );
-    }
+    x = /<hh:align\b/.test(x)
+      ? x.replace(/(<hh:align\b[^>]*?\bhorizontal=")[^"]*(")/, `$1${style.align}$2`)
+      : x.replace(/^(<hh:paraPr\b[^>]*>)/, `$1<hh:align horizontal="${style.align}" vertical="BASELINE"/>`);
   }
-  if (style.indent !== undefined) {
-    if (/indent="[^"]*"/.test(mutated)) {
-      mutated = mutated.replace(/indent="[^"]*"/, `indent="${style.indent}"`);
-    } else {
-      mutated = mutated.replace(/<hh:paraPr /, `<hh:paraPr indent="${style.indent}" `);
-    }
+  if (style.indent !== undefined) x = setParaMargin(x, "intent", Math.round(style.indent));
+  if (style.lineSpacing !== undefined) {
+    const v = Math.round(style.lineSpacing);
+    x = x.replace(/<hh:lineSpacing\b[^>]*\/>/g, (el) =>
+      el.replace(/\btype="[^"]*"/, 'type="PERCENT"').replace(/\bvalue="[^"]*"/, `value="${v}"`)
+    );
   }
+  return x;
+}
 
-  const newHeader = header.replace(baseParaPr, baseParaPr + mutated);
-  zip.file(headerName, newHeader);
-
-  // Retarget the Nth paragraph
-  const sectionName = Object.keys(zip.files).find((n) => /^Contents\/section\d+\.xml$/i.test(n))!;
-  const xml = await zip.files[sectionName].async("string");
-  const paras = bodyParagraphs(xml);
-  if (paragraphIndex < 0 || paragraphIndex >= paras.length) {
-    return { retargeted: 0, paraPrId: newId };
-  }
-  const target = paras[paragraphIndex];
-  const retargeted = sliceSpan(xml, target).replace(/paraPrIDRef="\d+"/, `paraPrIDRef="${newId}"`);
-  const newXml = spliceSpan(xml, target, retargeted);
-  zip.file(sectionName, newXml);
-
+async function saveZip(zip: JSZip, outputPath: string): Promise<void> {
   if (zip.files["mimetype"]) {
     const mt = await zip.files["mimetype"].async("string");
     zip.file("mimetype", mt, { compression: "STORE" });
@@ -742,6 +839,49 @@ export async function applyHwpxParaStyle(
     compressionOptions: { level: 6 },
   });
   await writeFile(outputPath, out);
+}
+
+/**
+ * Apply paragraph formatting to the Nth body paragraph: clone the paragraph's
+ * current paraPr (so its spacing, margins and other settings are kept), change
+ * align / indent (<hc:intent>) / line spacing (<hh:lineSpacing>), append it to
+ * <hh:paraProperties> with itemCnt updated, and retarget the paragraph.
+ */
+export async function applyHwpxParaStyle(
+  inputPath: string,
+  outputPath: string,
+  paragraphIndex: number,
+  style: ParaStyle
+): Promise<{ retargeted: number; paraPrId: string }> {
+  const bytes = await readFile(inputPath);
+  const zip = await JSZip.loadAsync(bytes);
+  const headerName = Object.keys(zip.files).find((n) => /^Contents\/header\.xml$/i.test(n));
+  if (!headerName) throw new Error("Contents/header.xml missing — cannot edit paraPr");
+  const sectionName = Object.keys(zip.files).find((n) => /^Contents\/section\d+\.xml$/i.test(n));
+  if (!sectionName) throw new Error("No Contents/section*.xml found in .hwpx");
+  let header = await zip.files[headerName].async("string");
+  const xml = await zip.files[sectionName].async("string");
+
+  const paras = bodyParagraphs(xml);
+  if (paragraphIndex < 0 || paragraphIndex >= paras.length) {
+    return { retargeted: 0, paraPrId: "" };
+  }
+  const target = paras[paragraphIndex];
+  const targetXml = sliceSpan(xml, target);
+  const baseId = targetXml.match(/^<hp:p\b[^>]*?\bparaPrIDRef="(\d+)"/)?.[1] ?? "0";
+
+  const sl = styleList(header, ["hh:paraProperties", "hh:paraPrList"], "hh:paraPr");
+  const base = expandSelfClosing(sl.items.find((it) => styleIdOf(it) === baseId) ?? sl.items[0]);
+  const newId = String(Math.max(...sl.items.map((it) => Number(styleIdOf(it) ?? 0))) + 1);
+  header = appendStyle(header, sl, restyleParaPr(base, newId, style));
+  zip.file(headerName, header);
+
+  const retargeted = targetXml.replace(
+    /^(<hp:p\b[^>]*?\bparaPrIDRef=")\d+(")/,
+    `$1${newId}$2`
+  );
+  zip.file(sectionName, spliceSpan(xml, target, retargeted));
+  await saveZip(zip, outputPath);
   return { retargeted: 1, paraPrId: newId };
 }
 
@@ -895,90 +1035,36 @@ export async function applyHwpxTextStyle(
   const zip = await JSZip.loadAsync(bytes);
   const headerName = Object.keys(zip.files).find((n) => /^Contents\/header\.xml$/i.test(n));
   if (!headerName) throw new Error("Contents/header.xml missing — cannot edit charPr");
+  const sectionName = Object.keys(zip.files).find((n) => /^Contents\/section\d+\.xml$/i.test(n));
+  if (!sectionName) throw new Error("No Contents/section*.xml found in .hwpx");
   let header = await zip.files[headerName].async("string");
-
-  // Find the existing <hh:charPrList> ... </hh:charPrList> if present, else the
-  // last <hh:charPr id="..."> element block.
-  const listMatch = /<hh:charPrList>([\s\S]*?)<\/hh:charPrList>/.exec(header);
-  const charPrRegex = /<hh:charPr [^>]*>[\s\S]*?<\/hh:charPr>/g;
-  const list = listMatch ? listMatch[1] : header;
-  const all = [...list.matchAll(charPrRegex)];
-  if (all.length === 0) throw new Error("No <hh:charPr> found in header.xml");
-  const baseCharPr = all[0][0];
-  const baseId = baseCharPr.match(/id="(\d+)"/)?.[1] ?? "0";
-  const maxId = Math.max(
-    ...all.map((m) => Number(m[0].match(/id="(\d+)"/)?.[1] ?? 0))
-  );
-  const newId = String(maxId + 1);
-
-  // Mutate baseCharPr to a new charPr with the requested style
-  let mutated = baseCharPr.replace(/id="\d+"/, `id="${newId}"`);
-  if (style.color) {
-    if (/<hc:color [^>]*>/.test(mutated)) {
-      mutated = mutated.replace(/<hc:color [^>]*\/>/, `<hc:color val="#${style.color}"/>`);
-    } else {
-      mutated = mutated.replace(
-        /<\/hh:charPr>/,
-        `<hc:color val="#${style.color}"/></hh:charPr>`
-      );
-    }
-  }
-  // bold / italic / underline are usually attributes, not children
-  if (style.bold !== undefined) {
-    if (/bold="[^"]*"/.test(mutated)) {
-      mutated = mutated.replace(/bold="[^"]*"/, `bold="${style.bold ? "1" : "0"}"`);
-    } else {
-      mutated = mutated.replace(/<hh:charPr /, `<hh:charPr bold="${style.bold ? "1" : "0"}" `);
-    }
-  }
-  if (style.italic !== undefined) {
-    if (/italic="[^"]*"/.test(mutated)) {
-      mutated = mutated.replace(/italic="[^"]*"/, `italic="${style.italic ? "1" : "0"}"`);
-    } else {
-      mutated = mutated.replace(/<hh:charPr /, `<hh:charPr italic="${style.italic ? "1" : "0"}" `);
-    }
-  }
-  if (style.fontSize) {
-    if (/height="\d+"/.test(mutated)) {
-      mutated = mutated.replace(/height="\d+"/, `height="${style.fontSize}"`);
-    }
-  }
-
-  const newHeader = header.replace(baseCharPr, baseCharPr + mutated);
-  zip.file(headerName, newHeader);
-
-  // Now retarget the first run carrying targetText
-  const sectionName = Object.keys(zip.files).find((n) => /^Contents\/section\d+\.xml$/i.test(n))!;
   const xml = await zip.files[sectionName].async("string");
+
+  // 1) The first run carrying targetText, matched as it appears in the XML
+  //    (so "R&D" is looked up as "R&amp;D").
   const runRegex = new RegExp(
-    `(<hp:run )(charPrIDRef="\\d+")(>[^<]*<hp:t>[^<]*${escapeRegex(
-      targetText
-    )}[^<]*</hp:t>)`,
-    "g"
+    `<hp:run charPrIDRef="(\\d+)"(>[^<]*<hp:t>[^<]*${escapeRegex(
+      xmlEscape(targetText)
+    )}[^<]*</hp:t>)`
   );
-  let retargeted = 0;
-  const newXml = xml.replace(runRegex, (_m, openPart, _ref, rest) => {
-    if (retargeted > 0) return _m;
-    retargeted = 1;
-    return `${openPart}charPrIDRef="${newId}"${rest}`;
-  });
+  const hit = runRegex.exec(xml);
+  if (!hit) return { retargeted: 0, charPrId: "" };
 
-  if (retargeted === 0) {
-    return { retargeted: 0, charPrId: newId };
-  }
+  // 2) Clone that run's charPr with the requested changes, appended to the list.
+  const sl = styleList(header, ["hh:charProperties", "hh:charPrList"], "hh:charPr");
+  const base = expandSelfClosing(sl.items.find((it) => styleIdOf(it) === hit[1]) ?? sl.items[0]);
+  const newId = String(Math.max(...sl.items.map((it) => Number(styleIdOf(it) ?? 0))) + 1);
+  header = appendStyle(header, sl, restyleCharPr(base, newId, style));
+  zip.file(headerName, header);
 
+  // 3) Retarget the run.
+  const newXml =
+    xml.slice(0, hit.index) +
+    `<hp:run charPrIDRef="${newId}"${hit[2]}` +
+    xml.slice(hit.index + hit[0].length);
   zip.file(sectionName, newXml);
-  if (zip.files["mimetype"]) {
-    const mt = await zip.files["mimetype"].async("string");
-    zip.file("mimetype", mt, { compression: "STORE" });
-  }
-  const out = await zip.generateAsync({
-    type: "uint8array",
-    compression: "DEFLATE",
-    compressionOptions: { level: 6 },
-  });
-  await writeFile(outputPath, out);
-  return { retargeted, charPrId: newId };
+  await saveZip(zip, outputPath);
+  return { retargeted: 1, charPrId: newId };
 }
 
 export async function deleteHwpxImage(

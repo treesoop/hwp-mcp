@@ -7,9 +7,12 @@ import { HwpDocument } from "@rhwp/core";
 import { initRhwp } from "../src/core/wasm-init.js";
 import { bodyParagraphs, bodyTables, findElements, sliceSpan } from "../src/core/owpml-scan.js";
 import {
+  applyHwpParagraphStyle,
+  applyHwpTextStyle,
   deleteHwpParagraph,
   setHwpCellText,
   setHwpParagraphText,
+  fontSizeToHwpUnits,
 } from "../src/tools/edit.js";
 
 // A synthetic .hwpx shaped like the files Hancom writes:
@@ -192,5 +195,78 @@ describe("setHwpCellText", () => {
     expect(sec).toContain("새 셀 글");
     expect(sec).not.toContain("바깥 셀 둘째 문단"); // text-only extra paragraph removed
     expect(findElements(sec, "hp:tbl")).toHaveLength(2);
+  });
+});
+
+describe("style tools write OWPML that Hancom reads", () => {
+  it("applyHwpTextStyle clones the run's own charPr, uses <hh:bold/>, and keeps itemCnt in sync", async () => {
+    const r = await applyHwpTextStyle({
+      file_path: fix,
+      target_text: "마지막 문단",
+      bold: true,
+      underline: true,
+      color: "ff0000",
+      font_size: 14,
+      output_path: out,
+    });
+    expect(r).toMatch(/적용|applied/);
+    const header = await part(out, "Contents/header.xml");
+    const list = header.match(/<hh:charProperties itemCnt="(\d+)">([\s\S]*?)<\/hh:charProperties>/)!;
+    const items = [...list[2].matchAll(/<hh:charPr\b[^>]*\bid="(\d+)"[^>]*>[\s\S]*?<\/hh:charPr>/g)];
+    expect(Number(list[1])).toBe(items.length);
+    const added = items[items.length - 1]; // appended last, ids stay in order
+    expect(items.map((m) => Number(m[1]))).toEqual([...items.map((m) => Number(m[1]))].sort((a, b) => a - b));
+    const open = added[0].match(/^<hh:charPr[^>]*>/)![0];
+    expect(open).toContain('height="1400"'); // 14pt
+    expect(open).toContain('textColor="#FF0000"');
+    expect(open).toContain('borderFillIDRef="7"'); // cloned from charPr 1, not charPr 0
+    expect(open).not.toMatch(/\bbold=/);
+    expect(added[0]).toContain("<hh:bold/>");
+    expect(added[0]).toMatch(/<hh:underline type="BOTTOM"/);
+    const sec = await part(out, "Contents/section0.xml");
+    expect(sec).toContain(`<hp:run charPrIDRef="${added[1]}"><hp:t>마지막 문단</hp:t>`);
+  });
+
+  it("applyHwpTextStyle matches targets containing XML-escaped characters", async () => {
+    const mid = join(tmpdir(), `hwp-mcp-owpml-mid-${process.pid}.hwpx`);
+    await setHwpParagraphText({ file_path: fix, index: 2, text: "R&D 예산", output_path: mid });
+    const r = await applyHwpTextStyle({ file_path: mid, target_text: "R&D", italic: true, output_path: out });
+    rmSync(mid);
+    expect(r).toMatch(/적용|applied/);
+    expect(await part(out, "Contents/header.xml")).toContain("<hh:italic/>");
+  });
+
+  it("font_size is read as points, with HWP units still accepted", () => {
+    expect(fontSizeToHwpUnits(12)).toBe(1200);
+    expect(fontSizeToHwpUnits(10.5)).toBe(1050);
+    expect(fontSizeToHwpUnits(1300)).toBe(1300);
+  });
+
+  it("applyHwpParagraphStyle clones the paragraph's paraPr and sets indent and line spacing in both switch branches", async () => {
+    const r = await applyHwpParagraphStyle({
+      file_path: fix,
+      paragraph_index: 2,
+      align: "CENTER",
+      indent: 1000,
+      line_spacing: 200,
+      output_path: out,
+    });
+    expect(r).toMatch(/적용|applied/);
+    const header = await part(out, "Contents/header.xml");
+    const list = header.match(/<hh:paraProperties itemCnt="(\d+)">([\s\S]*?)<\/hh:paraProperties>/)!;
+    const items = [...list[2].matchAll(/<hh:paraPr\b[^>]*\bid="(\d+)"[^>]*>[\s\S]*?<\/hh:paraPr>/g)];
+    expect(Number(list[1])).toBe(items.length);
+    const added = items[items.length - 1][0];
+    expect(added).toContain('<hh:align horizontal="CENTER" vertical="BASELINE"/>');
+    expect([...added.matchAll(/<hh:lineSpacing [^>]*value="(\d+)"/g)].map((m) => m[1])).toEqual(["200", "200"]);
+    // HwpUnitChar case holds the value in HWP units (Hancom shows 10pt);
+    // the default branch holds twice that, as Hancom writes it
+    expect([...added.matchAll(/<hc:intent value="(-?\d+)"/g)].map((m) => m[1])).toEqual(["1000", "2000"]);
+    // other settings of the original paraPr (left margin, spacing) are kept
+    expect(added).toContain('<hc:left value="3504"');
+    expect(added).not.toMatch(/<hh:paraPr[^>]*\b(indent|align)=/);
+    const sec = await part(out, "Contents/section0.xml");
+    const p2 = sliceSpan(sec, bodyParagraphs(sec)[2]);
+    expect(p2).toContain(`paraPrIDRef="${items[items.length - 1][1]}"`);
   });
 });

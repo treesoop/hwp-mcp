@@ -270,8 +270,8 @@ HWP_MCP_CACHE_DIR=/path     # 캐시 위치
 
 | 도구 | `.hwpx` | 설명 |
 |------|:---:|------|
-| `apply_hwp_text_style` | ✅ | 글자 색·볼드·이탤릭·밑줄·크기 (charPr 추가) |
-| `apply_hwp_paragraph_style` | ✅ | 문단 정렬·들여쓰기·줄간격 (paraPr 추가) |
+| `apply_hwp_text_style` | ✅ | 글자 색·볼드·이탤릭·밑줄·크기(pt) (기존 charPr 복제 후 추가) |
+| `apply_hwp_paragraph_style` | ✅ | 문단 정렬·들여쓰기·줄간격 (기존 paraPr 복제 후 추가) |
 
 ### 쓰기 — 이미지 / 표 / 신규 (4)
 

@@ -400,7 +400,7 @@ const TOOLS = [
   {
     name: "apply_hwp_paragraph_style",
     description:
-      "Apply paragraph formatting (alignment·indent·line_spacing) to the Nth paragraph in an .hwpx. Adds a new paraPr to header.xml and retargets the paragraph's paraPrIDRef. align: LEFT|CENTER|RIGHT|JUSTIFY|DISTRIBUTE. Args: file_path, paragraph_index, align/indent/line_spacing (any subset), output_path (optional).",
+      "Apply paragraph formatting (alignment·indent·line_spacing) to the Nth body paragraph in an .hwpx. Clones the paragraph's current paraPr in header.xml (other settings are kept), applies the changes, and retargets the paragraph. align: LEFT|CENTER|RIGHT|JUSTIFY|DISTRIBUTE; indent: first-line indent in HWP units (1pt = 100, negative = hanging); line_spacing: percent (e.g. 160). Args: file_path, paragraph_index, align/indent/line_spacing (any subset), output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
@@ -466,7 +466,7 @@ const TOOLS = [
   {
     name: "apply_hwp_text_style",
     description:
-      "Apply formatting (color/bold/italic/underline/font_size) to the first run that contains target_text. Adds a new charPr to header.xml and retargets the matching <hp:run>. Color is a 6-digit hex (e.g. 'FF0000'). Args: file_path, target_text, color/bold/italic/underline/font_size (any subset), output_path (optional).",
+      "Apply formatting (color/bold/italic/underline/font_size) to the first run that contains target_text. Clones that run's charPr in header.xml (its font, size and colour are kept), applies the changes, and retargets the run; the whole run is restyled. Color is a 6-digit hex (e.g. 'FF0000'); font_size is in points (e.g. 12; values above 200 are read as HWP units). Args: file_path, target_text, color/bold/italic/underline/font_size (any subset), output_path (optional).",
     inputSchema: {
       type: "object",
       properties: {
