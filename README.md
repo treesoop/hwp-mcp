@@ -84,11 +84,12 @@ Node.js 20 이상 필요. **macOS · Windows · Linux 모두 지원** — 엔진
 ### 설치 확인
 
 ```bash
-claude mcp list | grep hwp-mcp
+claude mcp list
 # hwp-mcp: npx -y hwp-mcp  - ✓ Connected
 ```
 
-`✓ Connected` 가 뜨면 끝.
+`hwp-mcp` 줄에 `✓ Connected`가 표시되면 MCP 연결이 된 것입니다.
+rhwp 엔진이 준비됐는지는 `hwp_engine_status`로 확인하세요.
 
 ### 처음 써보기 (60초)
 
@@ -124,7 +125,7 @@ AI: # hello.hwpx
 ```bash
 claude mcp remove hwp-mcp
 claude mcp add hwp-mcp -- npx -y hwp-mcp@latest
-claude mcp list | grep hwp-mcp   # ✓ Connected
+claude mcp list   # hwp-mcp 줄에서 ✓ Connected 확인
 ```
 
 설정 파일 방식(Claude Desktop/Cursor)이면 `args` 를 `["-y", "hwp-mcp@latest"]` 로:
