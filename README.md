@@ -43,8 +43,9 @@ hwp-mcp 를 설치해 줘. 한글(.hwp/.hwpx) 문서를 읽고 쓰는 MCP 서버
 
 1. 아래 명령으로 설치해:
    claude mcp add hwp-mcp -- npx -y hwp-mcp@latest
-   (Claude Desktop·Cursor·VS Code 를 쓰면 설정 JSON 의 mcpServers 에
-    "hwp-mcp": { "command": "npx", "args": ["-y", "hwp-mcp@latest"] } 를 넣어 줘)
+   (Claude Desktop·Cursor 를 쓰면 각 앱의 MCP 설정 JSON 의 mcpServers 에
+    "hwp-mcp": { "command": "npx", "args": ["-y", "hwp-mcp@latest"] } 를 넣어 줘.
+    VS Code Copilot 은 아래 VS Code 설정을 따라 줘.)
 
 2. 설치되면 세션을 재시작하고 `claude mcp list` 로 ✓ Connected 를 확인해.
 
@@ -66,12 +67,28 @@ hwp-mcp 를 설치해 줘. 한글(.hwp/.hwpx) 문서를 읽고 쓰는 MCP 서버
 claude mcp add hwp-mcp -- npx -y hwp-mcp
 ```
 
-### Claude Desktop / Cursor / VS Code (settings JSON)
+### Claude Desktop / Cursor (settings JSON)
 
 ```json
 {
   "mcpServers": {
     "hwp-mcp": {
+      "command": "npx",
+      "args": ["-y", "hwp-mcp"]
+    }
+  }
+}
+```
+
+### VS Code Copilot
+
+Copilot 하네스를 사용한다면 [작업 영역 루트의 `.mcp.json`](https://code.visualstudio.com/docs/agents/reference/mcp-configuration#portable-configuration)에 다음 설정을 추가하세요. VS Code의 `settings.json`이나 이전 `.vscode/mcp.json` 형식과는 다릅니다.
+
+```json
+{
+  "mcpServers": {
+    "hwp-mcp": {
+      "type": "stdio",
       "command": "npx",
       "args": ["-y", "hwp-mcp"]
     }
